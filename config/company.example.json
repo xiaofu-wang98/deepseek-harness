@@ -1,0 +1,22 @@
+{
+  "provider": "custom",
+  "base_url": "https://your-gateway.example.invalid/v1",
+  "api": "openai-responses",
+  "api_key": "REPLACE_WITH_COMPANY_API_KEY",
+  "default_model": "deepseek-v4-flash",
+  "calculation_scanner_mode": "candidate",
+  "models": [
+    "deepseek-v4-flash",
+    "deepseek-v4-pro"
+  ],
+  "context_window": 131072,
+  "tool_result_inline_bytes": 196608,
+  "reasoning_effort": "xhigh",
+  "max_output_tokens": 8192,
+  "request_timeout_ms": 120000,
+  "stream_idle_timeout_ms": 30000,
+  "review_seconds": 0,
+  "review_calls": 0,
+  "review_continuous_seconds": 1200,
+  "review_stall_calls": 120
+}

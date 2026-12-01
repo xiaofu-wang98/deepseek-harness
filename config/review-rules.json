@@ -1,0 +1,14 @@
+{
+  "version": "4.0.0",
+  "aliases": {},
+  "rules": [
+    {"id":"batch","enabled":true,"name":"批号与样品标识","description":"核对同一对象的批号；不同编号没有映射依据时需确认。","handler":"semantic","required_evidence":"样品范围、批号出现位置、对应关系说明"},
+    {"id":"cross_table","enabled":true,"name":"汇总与明细一致性","description":"先确认项目、批次、条件、时间点、单位对应，再完整比较选定数据域。","handler":"table_compare","required_evidence":"两表表头、项目/批次/条件说明、脚注、全部对应数据"},
+    {"id":"numeric","enabled":true,"name":"数值复算","description":"仅复算已确认适用公式，不自行制定接受标准。按原文报告的小数位比较舍入结果。","handler":"table_calculate","required_evidence":"列含义、公式适用依据、输入值、报告值"},
+    {"id":"claim","enabled":true,"name":"数据与结论","description":"结论必须对照相关数据；趋势或一致性标准不明确时需确认。","handler":"semantic","required_evidence":"结论原文、对应完整数据范围、方法及条件"},
+    {"id":"caption","enabled":true,"name":"图表标题与引用","description":"核对图表编号、标题与正文引用。","handler":"semantic","required_evidence":"标题及对应引用"},
+    {"id":"scope","enabled":true,"name":"检测项目与章节范围","description":"对照报告声明项目与实际章节/结果，不能仅凭局部未出现就认定缺失。","handler":"semantic","required_evidence":"声明范围、目录及对应结果"},
+    {"id":"bilingual","enabled":true,"name":"中英文描述一致性","description":"核对对应中英文事实，不必判定哪种语言为正确版本才能报告矛盾。","handler":"semantic","required_evidence":"对应双语片段及上下文"},
+    {"id":"protocol","enabled":true,"name":"方案与报告对照","description":"核对同一阶段的条件、项目、批号，追查变更或例外说明。","handler":"semantic","required_evidence":"方案要求、报告实际内容、阶段与变更说明"}
+  ]
+}

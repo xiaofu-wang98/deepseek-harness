@@ -1,0 +1,13 @@
+node_modules/
+.dsh-home/
+config/local.env
+workspace/input/
+workspace/output/
+__pycache__/
+*.pyc
+transfer/
+.dsh-review-home/
+tests.zip
+config/*-verified-findings.json
+
+config/company.json

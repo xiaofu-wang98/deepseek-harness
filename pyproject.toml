@@ -1,0 +1,13 @@
+[project]
+name = "cdmo-review-toolkit"
+version = "0.2.3"
+description = "Evidence-backed CDMO Word report review tools for DeepSeek Harness"
+requires-python = ">=3.10"
+dependencies = [
+  "python-docx==1.2.0",
+  "lxml==6.1.1",
+  "openpyxl==3.1.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

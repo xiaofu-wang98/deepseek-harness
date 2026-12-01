@@ -1,0 +1,17 @@
+{
+  "name": "deepseek-harness",
+  "version": "0.2.5",
+  "description": "ADQC report data trace review assistant on DeepSeek Harness",
+  "main": "index.js",
+  "scripts": {
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-harness.ps1",
+    "test": "python -m unittest discover -s tests -v && node --test tests/harness-runtime.test.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.1.2-rc.1"
+  }
+}
