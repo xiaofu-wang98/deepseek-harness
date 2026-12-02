@@ -1,4 +1,4 @@
-﻿param([switch]$Headless,[string]$Task,[int]$Port=3081,[string]$Config='config/company.json',[string]$Model,[switch]$BuildOnly)
+﻿param([switch]$Headless,[string]$Task,[int]$Port=3081,[string]$Config='config/company.json',[string]$Model,[ValidateSet('custom','deepseek-official')][string]$Provider,[switch]$BuildOnly)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
@@ -43,9 +43,15 @@ function Install-FirstRunDependencies {
 }
 
 Install-FirstRunDependencies
-$settings=Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
-if(-not $settings.api_key -or $settings.api_key -eq 'REPLACE_WITH_COMPANY_API_KEY'){throw 'Configure company API key in config/company.json'}
-$env:CDMO_LLM_API_KEY=$settings.api_key
+$hasCompanyConfig=Test-Path -LiteralPath $Config -PathType Leaf
+if(-not $hasCompanyConfig -and $Config -ne 'config/company.json'){throw "找不到指定配置文件：$Config"}
+$settingsPath=if($hasCompanyConfig){$Config}else{'config/company.example.json'}
+$settings=Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$companyKey=if($env:CDMO_LLM_API_KEY){$env:CDMO_LLM_API_KEY}else{$settings.api_key}
+$companyEnabled=$hasCompanyConfig -and $companyKey -and $companyKey -ne 'REPLACE_WITH_COMPANY_API_KEY'
+if($companyEnabled){$env:CDMO_LLM_API_KEY=$companyKey}
+if(-not $Provider){$Provider=if($companyEnabled){'custom'}else{'deepseek-official'}}
+if($Provider -eq 'custom' -and -not $companyEnabled){throw '请在 config/company.json 配置公司网关 API Key，或选择 DeepSeek 官方直连。'}
 $env:CDMO_MAX_OUTPUT_TOKENS=[string]$settings.max_output_tokens
 $env:CDMO_CONTEXT_WINDOW=[string]$settings.context_window
 $inlineBytes=$(if($null -ne $settings.tool_result_inline_bytes){[int]$settings.tool_result_inline_bytes}else{196608})
@@ -58,9 +64,15 @@ $env:CDMO_STALL_CALLS=[string]$(if($null -ne $settings.review_stall_calls){$sett
 $calculationMode=$(if($null -ne $settings.calculation_scanner_mode){[string]$settings.calculation_scanner_mode}else{'candidate'})
 if($calculationMode -notin @('off','shadow','candidate')){throw 'calculation_scanner_mode must be off, shadow or candidate'}
 $env:CDMO_CALC_SCANNER_MODE=$calculationMode
-if(-not $Model){$Model=$settings.default_model}
-if($Model -notin $settings.models){throw 'Model not in configured models'}
-if($settings.api -notin @('openai-responses','openai-completions')){throw 'Unsupported API protocol'}
+$officialModels=@('deepseek-flash','deepseek-v4-pro','deepseek-v4-flash')
+if($Provider -eq 'deepseek-official'){
+ if(-not $Model){$Model='deepseek-flash'}
+ if($Model -notin $officialModels){throw 'DeepSeek 官方模型支持 deepseek-flash 和 deepseek-v4-pro。'}
+}else{
+ if(-not $Model){$Model=$settings.default_model}
+ if($Model -notin $settings.models){throw 'Model not in configured models'}
+}
+if($companyEnabled -and $settings.api -notin @('openai-responses','openai-completions')){throw 'Unsupported API protocol'}
 $env:PYTHONUTF8='1'
 New-Item -ItemType Directory -Force -Path "$env:DSH_HOME/.agent-presets/cdmo-review" | Out-Null
 $preset=Get-Content config/presets/cdmo-review/agent.cordis.yml -Raw -Encoding UTF8
@@ -72,16 +84,37 @@ $ext=([Uri](Join-Path $root 'extensions/cdmo-review/index.mjs')).AbsoluteUri.Rep
 $uploadExt=([Uri](Join-Path $root 'extensions/adqc-upload/index.mjs')).AbsoluteUri.Replace("'","''")
 [IO.File]::WriteAllText("$env:DSH_HOME/.agent-presets/cdmo-review/agent.cordis.yml",$preset.Replace('__CDMO_EXTENSION__',$ext).Replace('__CDMO_PERSONA__',$persona),(New-Object System.Text.UTF8Encoding($false)))
 Copy-Item config/presets/cdmo-review/preset.yml "$env:DSH_HOME/.agent-presets/cdmo-review/preset.yml" -Force
-$url=$settings.base_url.Replace("'","''")
 $model=$Model.Replace("'","''")
-$effort=$settings.reasoning_effort
-if($effort -notin @('off','low','medium','high','xhigh')){throw 'Invalid reasoning effort'}
 $patch=@"
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: custom
+    provider: $Provider
     model: '$model'
+- id: llm-deepseek
+  name: '@deepseek-ai/dsh-llm-deepseek'
+  config:
+    baseURL: 'https://api.deepseek.com'
+    apiKeyEnv: DEEPSEEK_API_KEY
+    maxTokens: $($settings.max_output_tokens)
+    models:
+      - id: deepseek-flash
+        name: 'DeepSeek Flash'
+        contextWindow: 1000000
+        inputModalities: [text, image]
+      - id: deepseek-v4-pro
+        name: 'DeepSeek V4 Pro'
+        contextWindow: 1000000
+      - id: deepseek-v4-flash
+        name: 'DeepSeek Flash（兼容旧会话）'
+        contextWindow: 1000000
+"@
+if($companyEnabled){
+ $url=$settings.base_url.Replace("'","''")
+ $effort=$settings.reasoning_effort
+ if($effort -notin @('off','low','medium','high','xhigh')){throw 'Invalid reasoning effort'}
+ $patch += @"
+
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -112,6 +145,7 @@ foreach($configuredModel in $settings.models){
               high: high
               xhigh: xhigh
 "@
+}
 }
 $patch += "`n- id: spill-policy`n  config:`n    maxInlineBytes: $inlineBytes`n"
 

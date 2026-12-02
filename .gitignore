@@ -2,6 +2,7 @@ node_modules/
 .dsh-home/
 config/local.env
 workspace/input/
+workspace/uploads/
 workspace/output/
 __pycache__/
 *.pyc
@@ -11,3 +12,7 @@ tests.zip
 config/*-verified-findings.json
 
 config/company.json
+
+workspace/templates/sop/*
+!workspace/templates/sop/.gitkeep
+.pytest_cache/

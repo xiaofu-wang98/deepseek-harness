@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>CDMO · SOP 编制看板</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="identity"><span class="brand">CDMO</span><h1>SOP 编制看板</h1></div>
+    <span id="connection" class="connection" data-status="loading" role="status">载入中</span>
+    <div class="header-actions" id="replay-controls" hidden>
+      <button id="play" type="button">重播动画</button>
+      <div class="speed" aria-label="回放速度">
+        <button id="speed1" aria-pressed="true" type="button">1×</button>
+        <button id="speed2" aria-pressed="false" type="button">2×</button>
+      </div>
+      <button id="skip" type="button">跳至终态</button>
+    </div>
+  </header>
+  <main>
+    <div class="summary">
+      <div><p class="eyebrow">项目</p><h2 id="project">—</h2></div>
+      <div id="summary-counts" class="counts" aria-live="polite"></div>
+      <p id="qa-status" class="qa-status"></p>
+    </div>
+    <div class="workbench">
+      <section class="panel evidence" aria-labelledby="evidence-title">
+        <header><h2 id="evidence-title">来源证据</h2><p id="source-names">等待读取</p></header>
+        <div id="source-list" class="panel-body" tabindex="0" aria-label="证据列表"></div>
+      </section>
+      <section class="panel timeline" aria-labelledby="timeline-title">
+        <header><h2 id="timeline-title">执行轨迹</h2><p>从解析到校验的活动记录</p></header>
+        <div class="lane-labels" aria-hidden="true"><span>解析</span><span>取证</span><span>SOP</span><span>R01 / QA</span></div>
+        <div class="graph-scroll" id="graph-scroll" tabindex="0" aria-label="执行泳道">
+          <svg id="lane-graph" viewBox="0 0 320 160" role="img" aria-label="四泳道执行轨迹"></svg>
+        </div>
+        <div id="operation-log" class="panel-body log" tabindex="0" aria-label="操作日志"></div>
+      </section>
+      <section class="panel drafts" aria-labelledby="drafts-title">
+        <header><h2 id="drafts-title">文档装配</h2><p id="template-name">等待载入模板</p></header>
+        <div class="draft-toolbar">
+          <div class="tabs" role="tablist" aria-label="模板">
+            <button type="button" role="tab" id="tab-sop" aria-controls="slot-tree" aria-selected="true">主 SOP <small></small></button>
+            <button type="button" role="tab" id="tab-record" aria-controls="slot-tree" aria-selected="false">R01 <small></small></button>
+          </div>
+          <label class="filter-label">状态
+            <select id="slot-filter" aria-label="筛选槽位状态">
+              <option value="all">全部</option><option value="filled">已填</option><option value="missing">待补录</option>
+              <option value="kept">保留</option><option value="protected">现场保护</option><option value="pending">待处理</option>
+            </select>
+          </label>
+        </div>
+        <div id="slot-tree" class="panel-body slots" role="tabpanel" aria-labelledby="tab-sop" tabindex="0"></div>
+      </section>
+    </div>
+  </main>
+  <svg id="flight-overlay" aria-hidden="true"></svg>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

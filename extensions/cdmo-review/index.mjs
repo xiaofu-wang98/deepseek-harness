@@ -5,6 +5,7 @@ import { mkdir, appendFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { artifactPublisher } from './artifacts.mjs';
+import { apply as applySop, classifyTurn, inSopMode } from '../cdmo-sop/index.mjs';
 import { schemas } from './schemas.mjs';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 export const name='cdmo-review';
@@ -74,6 +75,7 @@ function python(tool,args,owner,signal,runtime_budget){
  const result=workerQueue.catch(()=>{}).then(run);workerQueue=result;return result;
 }
 export function apply(ctx){
+ applySop(ctx);
  const sessions=new Map();
  const publish=artifactPublisher(ctx,root);
  const seconds=Math.max(0,Number(process.env.CDMO_REVIEW_SECONDS??600));
@@ -96,11 +98,13 @@ export function apply(ctx){
   if(s.timer||s.closed)return;
   const requested=seconds===0?continuousSeconds:Math.min(seconds,continuousSeconds);
   s.deadline??=Date.now()+requested*1000;
-  s.timer=setTimeout(()=>{s.closed=true;s.pauseReason='连续运行检查点';process.stderr.write('[CDMO] 到达连续运行检查点，已取消模型请求并保存部分结果。\n');s.agent.cancel(new Error('到达连续运行检查点，已保存部分结果；在本会话回复“继续”可续审'));void snapshot(s,'连续运行检查点').catch(e=>process.stderr.write(`保存失败: ${e.message}\n`));},Math.max(1,s.deadline-Date.now()));
+  s.timer=setTimeout(()=>{if(inSopMode(s.agent)){clear(s);return;}s.closed=true;s.pauseReason='连续运行检查点';process.stderr.write('[CDMO] 到达连续运行检查点，已取消模型请求并保存部分结果。\n');s.agent.cancel(new Error('到达连续运行检查点，已保存部分结果；在本会话回复“继续”可续审'));void snapshot(s,'连续运行检查点').catch(e=>process.stderr.write(`保存失败: ${e.message}\n`));},Math.max(1,s.deadline-Date.now()));
   s.timer.unref?.();
  }
  function clear(s){clearTimeout(s.timer);s.timer=null;}
  ctx.on('agent/pre-step',async({agent,messages,turn},next)=>{
+  classifyTurn(agent,messages,turn);
+  if(inSopMode(agent)){const previous=sessions.get(String(agent.session.id??agent.id));if(previous)clear(previous);return next();}
   const s=entry(agent);
   if(messages?.some(m=>m.source?.kind==='user')&&(s.userTurn!==turn||s.closed||s.finalResult)){
     clear(s);s.userTurn=turn;s.closed=false;s.failure=null;s.finalResult=null;s.finalResponseRequested=false;s.answerTextSeen=false;s.finalAnswerSeen=false;s.finalResponseAttempts=0;
@@ -113,6 +117,7 @@ export function apply(ctx){
  ctx.on('session/event',(session,event)=>{
   if(!['assistant/message','assistant/attempt','request/header'].includes(event.type))return;
   const s=sessions.get(String(session.id));if(!s)return;
+  if(inSopMode(s.agent))return;
   if(event.type==='assistant/message'){
    const hasText=event.data?.message?.content?.some(block=>block.type==='text'&&String(block.text??'').trim());
    if(hasText){s.answerTextSeen=true;if(s.finalResult)s.finalAnswerSeen=true;}
@@ -124,6 +129,7 @@ export function apply(ctx){
   void enqueue(s,async()=>{await mkdir(directory,{recursive:true});await appendFile(path.join(directory,filename),JSON.stringify(record,(k,v)=>/api.?key|authorization|password|token$/i.test(k)?'[redacted]':v)+'\n','utf8');});
  });
  ctx.on('agent/request',async({agent},next)=>{
+  if(inSopMode(agent))return next();
   const s=entry(agent);
   if(s.finalResult){
    if(s.finalResponseAttempts>=2)throw new Error('Final summary could not be emitted after two bounded attempts; open the generated HTML path from the saved result.');
@@ -142,6 +148,7 @@ export function apply(ctx){
    return output;
  });
  ctx.on('agent/turn-stopping',async({agent})=>{
+  if(inSopMode(agent))return;
   const s=entry(agent);
   if(s.finalResult){
    clear(s);
@@ -166,11 +173,12 @@ export function apply(ctx){
   }else {clear(s);s.closed=true;}
 
  });
- ctx.on('agent/error',({agent,error})=>{const s=entry(agent);s.failure=String(error?.message??error??'未知模型错误').slice(0,800);s.closed=true;clear(s);void snapshot(s,'模型或运行出错，未完成').catch(e=>process.stderr.write(`保存失败: ${e.message}\n`));});
+ ctx.on('agent/error',({agent,error})=>{if(inSopMode(agent))return;const s=entry(agent);s.failure=String(error?.message??error??'未知模型错误').slice(0,800);s.closed=true;clear(s);void snapshot(s,'模型或运行出错，未完成').catch(e=>process.stderr.write(`保存失败: ${e.message}\n`));});
  for(const [tool,parameters] of Object.entries(schemas))ctx.tools.register(defineTool({name:tool,description:descriptions[tool],
   parameters,output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},
   async execute(args,exec){
    if(!exec.agent)throw new Error('Owning agent required');
+   if(inSopMode(exec.agent))throw new Error('当前任务为 SOP 编制，请使用 sop_* 工具。');
    const s=entry(exec.agent);if(s.finalResult)throw new Error('Review finalized. Reply with final HTML link; no further tools.');startTimer(s);s.attempts++;
    if((s.closed||s.attempts>limit||Date.now()>s.deadline)&&tool!=='lightweight_finalize'){s.closed=true;throw new Error('本轮工具预算已用完；保存部分结果。用户在本会话回复“继续”即可续审。');}
    let result,payload;

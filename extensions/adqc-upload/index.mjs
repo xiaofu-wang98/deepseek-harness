@@ -1,24 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, mkdir, open, unlink } from 'node:fs/promises';
+import { link, mkdir, open, rmdir, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 export const name='adqc-upload';
 export const inject=['webServer','connection'];
 const projectRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
-const inputRoot=path.join(projectRoot,'workspace','input');
-const supported=new Set(['.docx','.xlsx']);
+const reviewTypes = new Set(['.docx', '.xlsx']);
+const sopTypes = new Map([
+ ['report', new Set(['.docx'])],
+ ['sop', new Set(['.docx'])],
+ ['record', new Set(['.docx'])],
+ ['ppt', new Set(['.pptx'])],
+]);
+const sopMaxBytes = 75 * 1024 * 1024;
 const defaultMaxBytes=200*1024*1024;
 
-export function safeFilename(encoded){
+export function safeFilename(encoded, supported=reviewTypes){
  let decoded;
  try{decoded=decodeURIComponent(String(encoded??''));}catch{throw new Error('文件名编码无效');}
  const base=path.basename(decoded).replace(/[<>:"/\\|?*\u0000-\u001f]/g,'_').trim().replace(/[. ]+$/g,'');
  const extension=path.extname(base).toLowerCase();
  let stem=path.basename(base,extension).trim().slice(0,140);
  if(!stem)stem='uploaded';
- if(!supported.has(extension))throw new Error('只支持 .docx 和 .xlsx 文件');
+ if(!supported.has(extension))throw new Error('只支持 ' + [...supported].join(' / ') + ' 文件');
  return stem+extension;
 }
 
@@ -41,11 +47,11 @@ async function receive(req,temp,maxBytes){
  return total;
 }
 
-async function publishUnique(temp,filename){
+async function publishUnique(directory,temp,filename){
  const extension=path.extname(filename);const stem=path.basename(filename,extension);
  for(let index=1;index<10000;index++){
   const candidate=index===1?filename:`${stem} (${index})${extension}`;
-  const destination=path.join(inputRoot,candidate);
+  const destination=path.join(directory,candidate);
   try{await link(temp,destination);return {destination,filename:candidate};}
   catch(error){if(error?.code!=='EEXIST')throw error;}
  }
@@ -58,19 +64,26 @@ function json(res,status,value){
  res.end(body);
 }
 
-export async function handleUpload(req,res,maxBytes=defaultMaxBytes){
+export async function handleUpload(req,res,maxBytes=defaultMaxBytes,root=projectRoot){
  if(req.method!=='POST'){res.writeHead(405,{'allow':'POST'});res.end();return;}
  let temp;
+ let uploadDirectory;
  try{
-  const filename=safeFilename(req.headers['x-adqc-filename']);
-  await mkdir(inputRoot,{recursive:true});
-  temp=path.join(inputRoot,`.adqc-upload-${randomUUID()}.tmp`);
-  const size=await receive(req,temp,maxBytes);
-  const saved=await publishUnique(temp,filename);
+  const role = req.headers['x-adqc-upload-role'];
+  if(role !== undefined && !sopTypes.has(role))throw new Error('无效的 SOP 上传文件角色');
+  const filename = safeFilename(req.headers['x-adqc-filename'], role === undefined ? reviewTypes : sopTypes.get(role));
+  const directory = role === undefined ? path.join(root,'workspace','input')
+   : path.join(root,'workspace','uploads','sop',role,randomUUID());
+  await mkdir(directory,{recursive:true});
+  if(role !== undefined)uploadDirectory = directory;
+  temp=path.join(directory,`.adqc-upload-${randomUUID()}.tmp`);
+  const size=await receive(req,temp,role === undefined ? maxBytes : Math.min(maxBytes,sopMaxBytes));
+  const saved=await publishUnique(directory,temp,filename);
   await unlink(temp);temp=undefined;
-  json(res,201,{path:path.relative(projectRoot,saved.destination).split(path.sep).join('/'),filename:saved.filename,size});
+  json(res,201,{path:path.relative(root,saved.destination).split(path.sep).join('/'),filename:saved.filename,size});
  }catch(error){
   if(temp)await unlink(temp).catch(()=>{});
+  if(uploadDirectory)await rmdir(uploadDirectory).catch(()=>{});
   json(res,error?.status??400,{error:error instanceof Error?error.message:String(error)});
  }
 }

@@ -4,14 +4,6 @@
 
 ## 启动
 
-先从样例创建本地接口配置。
-
-```powershell
-Copy-Item config/company.example.json config/company.json
-```
-
-编辑 `config/company.json`，填写实际接口地址 `base_url` 和 `api_key`，并核对 `api`、`models` 和 `default_model` 与接口提供方的设置一致。这个本地配置文件已被 Git 忽略。
-
 首次启动会自动执行：
 
 ```powershell
@@ -21,7 +13,14 @@ python -m pip install -r requirements.txt
 
 随后双击 **START.cmd**，或运行 `npm start`。安装成功后会按 `package-lock.json` 和 `requirements.txt` 的指纹跳过重复安装。若自动安装失败，启动窗口会显示上述两条手工命令；修复 Node.js、Python、公司网络或代理后重新运行即可。
 
-Web UI 输入框左下方提供“上传审核文件”，可直接选择最多六个 `.docx`/`.xlsx` 文件。文件保存到当前项目的 `workspace/input`，规范路径自动写入输入框；多文件仍会先让用户确认各文件角色。也可以继续手动提供路径。支持以下固定任务：
+### 模型与 API 密钥
+
+- **DeepSeek 官方直连**。启动后进入「设置 → 模型 → DeepSeek 官方」，在 **API 密钥** 输入框粘贴 DeepSeek 开放平台的密钥并保存。回到会话输入框，可在模型菜单选择 DeepSeek Flash 或 DeepSeek V4 Pro。终端也可使用启动环境的 DEEPSEEK_API_KEY。
+- **公司网关**。复制 `config/company.example.json` 为 `config/company.json`，再配置实际 API Key、接口地址和可用模型。已有公司配置时仍可同时选择官方模型。未配置公司网关时可直接启动官方模式。
+
+官方密钥由 Harness 本机凭据库保存。公司网关配置及 API 密钥均不进入发布包。
+
+在 Web UI 输入框左下方点击“上传审核文件”并选“审核报告”，可选择最多六个 `.docx`/`.xlsx` 文件。文件保存到当前项目的 `workspace/input`，规范路径自动写入输入框；多文件仍会先让用户确认各文件角色。也可以继续手动提供路径。支持以下固定任务：
 
 - 单报告：全面审核报告自身，包括正文、表格、双语和数据—描述—结论关系。
 - 方案＋报告：只核验方案要求与报告执行偏差。
@@ -50,3 +49,14 @@ Excel 使用 `openpyxl` 只读扫描，不运行宏、外部链接或公式重�
 0.2.4 删除了现行分支中的旧 `review_open`、工作包和证据账本 Python 实现，避免工具混用。0.2.5 增加项目内 Web 上传插件、路径规范化和有界 Excel 定向查询。
 
 未覆盖：非 `.xlsx` 原始数据、宏和外部链接执行、Excel 公式重算、图片内部视觉核查、完整页眉页脚/修订审核，以及参数不全的 R²。代码测试不能代替真实报告灰度验收。
+
+
+## SOP/R01 草稿与看板
+
+1. 用 `START.cmd` 启动本机 CDMO。点击输入框左下方的“上传审核文件”，选择“生成 SOP/R01”。
+2. 在弹窗中选择 AD 报告、同方法主 SOP 空模板、可选 R01 空模板和 PPT。填项目号及可选文号，点“上传并填入输入框”，核对后发送。启动后打开本机实时看板。中断后在原会话输入“恢复 SOP”，并附上运行 ID。
+3. 完成后从结果链接下载两份草稿和回放 HTML，也可从 `workspace/output/sop/<run_id>/` 打开。Word 中核查待补录、图谱批注和 R01 现场空白，再按现有流程复核。离线 HTML 双击即可打开，支持 1×、2×及跳至终态。
+
+SOP 引擎沿用现有 Python 依赖。已安装 `python-pptx` 时优先使用，缺少时从 PPTX 的 Office XML 读取。模型取证使用已选择的公司网关或官方直连，合成演练和离线回放可以本地运行。
+
+在源码仓库运行 `node scripts/e2e_sop_dry_run.mjs` 验证六工具链路。加 `--case-dir "<案例目录>"` 时会额外只读检查本地案例及模板，加 `--keep` 时保留合成产物。

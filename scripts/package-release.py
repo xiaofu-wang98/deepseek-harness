@@ -7,8 +7,12 @@ ROOT=Path(__file__).resolve().parents[1]
 version=json.loads((ROOT/'package.json').read_text(encoding='utf-8'))['version']
 files=['README.md','package.json','package-lock.json','requirements.txt','START.cmd','02_IMPORT_WORD.cmd',
        'config/company.example.json','config/review-rules.json',
-       'scripts/start-harness.ps1','scripts/import-word.ps1','scripts/preprocess-light.py','scripts/package-release.py']
-for folder in ['src/cdmo_review','extensions/cdmo-review','extensions/adqc-upload','config/presets/cdmo-review']:
+       'scripts/start-harness.ps1','scripts/import-word.ps1','scripts/preprocess-light.py','scripts/package-release.py',
+       'workspace/templates/sop/.gitkeep']
+for optional in ('config/release-samples.json','docs/ADQC_VALIDATION.md'):
+    if (ROOT/optional).is_file():
+        files.append(optional)
+for folder in ['src/cdmo_review','extensions/cdmo-review','extensions/adqc-upload','config/presets/cdmo-review','src/cdmo_sop','extensions/cdmo-sop']:
     files += [p.relative_to(ROOT).as_posix() for p in (ROOT/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts]
 target=ROOT/'transfer'/('CDMO-'+version+'-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.zip')
 target.parent.mkdir(exist_ok=True)
@@ -25,8 +29,9 @@ with ZipFile(target,'w',ZIP_DEFLATED) as z:
 with ZipFile(target) as z:
     assert z.testzip() is None
     assert not any(
-        n.startswith(('archive/', 'workspace/input/', 'workspace/output/', '.dsh-review-home/'))
+        n.startswith(('archive/', 'workspace/input/', 'workspace/uploads/', 'workspace/output/', '.dsh-review-home/'))
         or n in ('config/local.env', 'config/company.json')
+        or (n.startswith('workspace/templates/sop/') and n != 'workspace/templates/sop/.gitkeep')
         for n in z.namelist()
     )
 print(target)
