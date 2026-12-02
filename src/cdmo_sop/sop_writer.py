@@ -9,13 +9,17 @@ from lxml import etree as ET
 
 from .ooxml_comments import Comments
 from .source_parser import PR, R, relations, revision, w, word_text, xml, xp
-from .template_inspector import NUMBER
+from .rules import IDENTIFIER_BOUNDARY, load_rules
+from .source_parser import style_names, word_heading
+from .template_inspector import has_control
 
 MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent"
 DOC = "word/document.xml"
 REL = "word/_rels/document.xml.rels"
 TYPES = "[Content_Types].xml"
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+BLANK_ANCHOR = "\u00a0"
+MISSING_NUMBER = "文件编号缺失"
 
 
 def _dump(node):
@@ -100,58 +104,58 @@ def _write_cell(cell, value, yellow=False):
     if not paragraphs:
         paragraphs = [ET.SubElement(cell, w("p"))]
     anchor = _write_paragraph(paragraphs[0], value, yellow)
+    preserve = (".//w:sectPr | .//w:bookmarkStart | .//w:bookmarkEnd | .//w:drawing | .//w:pict "
+                "| .//w:commentRangeStart | .//w:commentReference | .//w:commentRangeEnd")
     for paragraph in paragraphs[1:]:
-        if word_text(paragraph).strip():
-            _write_paragraph(paragraph, "")
+        if not has_control(paragraph) and not xp(paragraph, preserve):
+            cell.remove(paragraph)
     if yellow:
         _shade(cell)
     return paragraphs[0], anchor
 
 
-def _replace(paragraph, replacements):
-    """Replace spans across split runs, keeping unaffected run formatting."""
-    tokens = [t for t in xp(paragraph, ".//w:t")
-              if not any(a.tag in {w("drawing"), w("pict"), w("del")} for a in t.iterancestors())]
-    for pattern, value in replacements:
-        if not value:
+def _replace(paragraph, pattern, replacement):
+    """Replace a match across split runs while retaining unaffected formatting."""
+    tokens = [t for t in xp(paragraph, ".//w:t") if not any(
+        a.tag in {w("drawing"), w("pict"), w("del"), w("moveFrom")} for a in t.iterancestors())]
+    combined = "".join(token.text or "" for token in tokens)
+    locations = []
+    offset = 0
+    for token in tokens:
+        end = offset + len(token.text or "")
+        locations.append((token, offset, end))
+        offset = end
+    missing = False
+    for match in reversed(list(pattern.finditer(combined))):
+        value = replacement(match) if callable(replacement) else replacement
+        if value == match[0]:
             continue
-        locations = []
-        offset = 0
-        for token in tokens:
-            end = offset + len(token.text or "")
-            locations.append((token, offset, end))
-            offset = end
-        combined = "".join(token.text or "" for token in tokens)
-        for match in reversed(list(re.finditer(pattern, combined, re.I))):
-            first = True
-            for token, start, end in locations:
-                if start >= match.end() or end <= match.start():
-                    continue
-                original = token.text or ""
-                token.text = (original[:max(match.start() - start, 0)] + (value if first else "")
-                              + original[min(match.end() - start, len(original)):])
-                token.set(SPACE, "preserve")
-                first = False
+        missing |= value is None
+        first = True
+        for token, start, end in locations:
+            if start >= match.end() or end <= match.start():
+                continue
+            original = token.text or ""
+            token.text = (original[:max(match.start() - start, 0)] + ((value or "") if first else "")
+                          + original[min(match.end() - start, len(original)):])
+            token.set(SPACE, "preserve")
+            first = False
+    return missing
 
 
-def _metadata(paragraph, role, meta, known_template_projects):
-    own = meta.get("record_doc_no") if role == "record" else meta.get("sop_doc_no")
-    replacements = []
-    if role == "record":
-        replacements.append((r"SOP\([A-Z]\)-[A-Z]+-IP(?:XXX|\d+)-\d+-(?:XXX|\d+)-R01", own or "[待补录]"))
-        # A referenced SOP keeps the main document number, never the R01 number.
-        replacements.insert(0, (r"SOP\([A-Z]\)-[A-Z]+-IP(?:XXX|\d+)-\d+-(?:XXX|\d+)(?![-\dA-Z])",
-                                meta.get("sop_doc_no") or "[待补录]"))
-    else:
-        replacements.append((NUMBER.pattern, own or "[待补录]"))
-    replacements.append((r"\bIPXXX\b|IPXXX(?=[^\x00-\x7f])", meta["project_code"]))
+def _metadata(paragraph, meta, known_template_projects, rules):
+    missing = _replace(paragraph, rules.document_template, lambda match: meta.get(
+        "record_doc_no" if match["record"] else "sop_doc_no"))
+    report_no = meta.get("report_doc_no")
+    if report_no or rules.unresolved_number(word_text(paragraph)):
+        missing |= _replace(paragraph, rules.report_template, lambda match: report_no or (
+            match[0] if rules.report.fullmatch(match[0]) else None))
+    _replace(paragraph, rules.placeholder, meta["project_code"])
     for old in known_template_projects:
         if old.upper() != meta["project_code"]:
-            replacements.append((r"(?<![A-Z\d])" + re.escape(old) + r"(?!\d)", meta["project_code"]))
-    # AD source numbers and example SOP identifiers are separate fields.
-    if meta.get("report_doc_no"):
-        replacements.insert(0, (r"TR\(G\)-AD-IP(?:XXX|\d+)-\d+-(?:XXX|\d+)", meta["report_doc_no"]))
-    _replace(paragraph, replacements)
+            pattern = re.compile(rf"(?<!{IDENTIFIER_BOUNDARY}){re.escape(old)}(?!{IDENTIFIER_BOUNDARY})", re.I)
+            _replace(paragraph, pattern, meta["project_code"])
+    return missing
 
 
 def _remove_figures(paragraph):
@@ -191,7 +195,7 @@ def _populate_table(table, slot, rows):
             empty = not value.strip()
             if ci in slot.get("preserve_critical", []) and ri == 1 and value and "*" not in value:
                 value += " *"
-            anchor = _write_cell(cell, value if not empty else "[待补录]", empty)
+            anchor = _write_cell(cell, value if not empty else BLANK_ANCHOR, empty)
             first = first or anchor
             if empty:
                 missing.append((ri, ci + 1, anchor))
@@ -204,7 +208,8 @@ def _check_protected(locked):
             raise ValueError("A protected template area was modified")
 
 
-def write_document(template_path, template, decisions, meta, destination):
+def write_document(template_path, template, decisions, meta, destination, *, rules=None):
+    rules = rules or load_rules()
     with ZipFile(template_path) as source:
         names = source.namelist()
         parts = {n: xml(source.read(n)) for n in names
@@ -219,7 +224,11 @@ def write_document(template_path, template, decisions, meta, destination):
         locked = [(node, ET.tostring(node, with_tail=False)) for slot, node in targets if slot["protected"]]
         body = parts[DOC].find(w("body"))
         role = template["role"]
-        template_projects = set(re.findall(r"IP\d+", template_path.stem, re.I))
+        identity_text = [template_path.stem, *(word_text(p) for name, node in parts.items() if name != DOC
+                                               for p in xp(node, ".//w:p"))]
+        template_projects = {m["project"] for value in identity_text for m in rules.document_template.finditer(value)}
+        template_projects.update(token for token in re.split(r"[^A-Za-z0-9]+", template_path.stem)
+                                 if token.upper().startswith("IP") and rules.project.fullmatch(token))
         removed = set()
         written = {}
         marked = []
@@ -232,13 +241,25 @@ def write_document(template_path, template, decisions, meta, destination):
                     anchor_paragraph = ET.Element(w("p"))
                     body.insert(0, anchor_paragraph)
                     paragraph = anchor_paragraph
-                    run = _new_run(paragraph, "文档信息 | Document information")
+                    run = _new_run(paragraph, BLANK_ANCHOR, yellow=True)
                 else:
                     paragraph = body_anchor
                     run = next(iter(xp(paragraph, "./w:r[w:t]")), None)
                     if run is None:
-                        run = _new_run(paragraph, "文档信息 | Document information")
+                        run = _new_run(paragraph, BLANK_ANCHOR, yellow=True)
             comments.add(paragraph, run, run, text)
+
+        processed = set()
+        locked_nodes = {node for node, _ in locked}
+
+        def rewrite_metadata(paragraph, sid, *, header=False):
+            if paragraph in processed or paragraph in locked_nodes:
+                return
+            processed.add(paragraph)
+            if _metadata(paragraph, meta, template_projects, rules):
+                run = _new_run(paragraph, BLANK_ANCHOR, yellow=True)
+                add_comment(paragraph, run, MISSING_NUMBER, metadata=header)
+                marked.append({"slot_id": sid, "reason": MISSING_NUMBER})
 
         for slot, node in targets:
             sid = slot["slot_id"]
@@ -247,28 +268,22 @@ def write_document(template_path, template, decisions, meta, destination):
                 if change:
                     raise ValueError(f"Protected slot: {sid}")
                 continue
-            if slot["kind"] == "header_footer" or (slot.get("default") == "keep_template"
-                                                   and not revision(node)):
+            if slot.get("default") == "keep_template" and not revision(node):
                 paragraphs = [node] if node.tag == w("p") else xp(node, ".//w:p")
                 for paragraph in paragraphs:
-                    _metadata(paragraph, role, meta, template_projects)
-                    if "[待补录]" in word_text(paragraph):
-                        marked.append({"slot_id": sid, "reason": "文件编号缺失"})
-                        for run in xp(paragraph, "./w:r[w:t[contains(., '[待补录]')]]"):
-                            old = _new_run(paragraph, word_text(run), yellow=True, previous=run)
-                            run.getparent().remove(run)
-                            add_comment(paragraph, old, "[待补录] 文件编号",
-                                        metadata=slot["part"] != DOC)
+                    rewrite_metadata(paragraph, sid, header=slot["part"] != DOC)
             if slot["kind"] == "figure_placeholder":
                 if revision(node):
                     raise ValueError(f"Historical figure has unresolved template revisions: {sid}")
                 removed |= _remove_figures(node)
                 note = change.get("missing_reason") if change else "请插入与本报告对应的原始图谱"
+                if change and change.get("source_refs"):
+                    note += " | 来源 " + "、".join(change["source_refs"])
                 if slot.get("caption_only"):
                     placeholder = ET.Element(w("p"))
                     node.addprevious(placeholder)
                     node = placeholder
-                run = _new_run(node, f"[待人工插入图谱：{note}]", yellow=True)
+                run = _write_paragraph(node, BLANK_ANCHOR, yellow=True)
                 add_comment(node, run, note)
                 marked.append({"slot_id": sid, "reason": note})
                 continue
@@ -277,8 +292,8 @@ def write_document(template_path, template, decisions, meta, destination):
             action = change["action"]
             if action == "missing_manual":
                 why = change["missing_reason"]
-                value = "[待补录]" if node.tag == w("tc") else f"[待人工补录：{why}]"
-                comment = f"[待补录] {why}"
+                value = BLANK_ANCHOR
+                comment = why + (" | 来源 " + "、".join(change["source_refs"]) if change.get("source_refs") else "")
                 marked.append({"slot_id": sid, "reason": why})
             else:
                 value = change["content"]
@@ -290,13 +305,14 @@ def write_document(template_path, template, decisions, meta, destination):
             yellow = action == "missing_manual"
             if node.tag == w("tbl"):
                 if yellow:
-                    first_cell = node.findall(w("tr"))[1].findall(w("tc"))[0]
                     for j, row in enumerate(node.findall(w("tr"))[1:slot["data_end"]], 1):
                         if j > 1:
                             node.remove(row)
-                    for cell in node.findall(w("tr"))[1].findall(w("tc"))[1:]:
-                        _write_cell(cell, "", False)
-                    paragraph, run = _write_cell(first_cell, value, True)
+                    anchors = [_write_cell(cell, BLANK_ANCHOR, True)
+                               for cell in node.findall(w("tr"))[1].findall(w("tc"))]
+                    paragraph, run = anchors[0]
+                    for extra_paragraph, extra_run in anchors[1:]:
+                        add_comment(extra_paragraph, extra_run, comment)
                 else:
                     (paragraph, run), missing_cells = _populate_table(node, slot, value)
                     for ri, ci, (p, r) in missing_cells:
@@ -311,14 +327,24 @@ def write_document(template_path, template, decisions, meta, destination):
             if action == "fill":
                 written[sid] = (row_values(node) if node.tag == w("tbl")
                                 else (word_text(run) if node.tag == w("p") else word_text(node)).strip())
+        # Older open runs did not map headings, but still need metadata replacement.
+        styles = style_names(source)
+        for paragraph in body.findall(w("p")):
+            if word_heading(paragraph, styles) and not revision(paragraph) and not has_control(paragraph):
+                rewrite_metadata(paragraph, None)
+        for name, part in parts.items():
+            if name == DOC:
+                continue
+            for paragraph in xp(part, ".//w:p"):
+                if not revision(paragraph) and not has_control(paragraph):
+                    rewrite_metadata(paragraph, None, header=True)
         if not meta.get("record_doc_no" if role == "record" else "sop_doc_no") and not any(
-                item["reason"] == "文件编号缺失" for item in marked):
+                item["reason"] == MISSING_NUMBER for item in marked):
             paragraph = ET.Element(w("p"))
             body.insert(0, paragraph)
-            notice = "文件编号 Document No. [待补录]"
-            run = _new_run(paragraph, notice, yellow=True)
-            comments.add(paragraph, run, run, "[待补录] 文件编号")
-            marked.append({"slot_id": None, "reason": "文件编号缺失"})
+            run = _new_run(paragraph, BLANK_ANCHOR, yellow=True)
+            comments.add(paragraph, run, run, MISSING_NUMBER)
+            marked.append({"slot_id": None, "reason": MISSING_NUMBER})
         _check_protected(locked)
         comments.register(comment_part)
         removed_parts = set()

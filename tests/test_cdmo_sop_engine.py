@@ -63,11 +63,11 @@ def make_cases(root):
     header = sop.sections[0].header.paragraphs[0]
     header.add_run("文件编号 Document No. SOP(C)-QC-IP")
     header.add_run("XXX-1-XXX")
-    purpose = sop.add_heading("目的 Purpose", 1)
+    purpose = sop.add_heading("IPXXX 目的 Purpose", 1)
     sop.add_comment(purpose.runs[0], text="Existing reviewer comment", author="Human reviewer")
     sop.add_paragraph("Placeholder example method text.")
     sop.add_heading("关键设备 Critical Equipment", 1)
-    grid(sop, [["名称 Name", "型号 Model"], ["Previous apparatus", "Old Model"], ["备注 Note", "Template footer"]])
+    grid(sop, [["名称 Name", "型号 Model"], ["Previous apparatus *", "Old Model"], ["备注 Note", "Template footer"]])
     sop.add_heading("注意事项 Precautions", 1)
     sop.add_paragraph("Example missing data.")
     sop.add_picture(BytesIO(base64.b64decode(PNG)))
@@ -79,8 +79,8 @@ def make_cases(root):
     rheader.add_run("文件编号 Document No. SOP(C)-QC-IPXXX-1-XXX-R01")
     record.add_heading("关键设备 Critical Equipment", 1)
     table = grid(record, [["名称 Name", "型号 Model", "批号 Batch No.", "判定 Judgement"],
-                          ["HPLC", "Previous model", "", "□合格 □不合格"],
-                          ["Detector", "Old detector", "", "□合格 □不合格"]])
+                          ["", "", "", "□合格 □不合格"],
+                          ["", "", "", "□合格 □不合格"]])
     table.cell(1, 2).merge(table.cell(2, 2))
     record.add_heading("记录 Record", 1)
     record.add_paragraph("")
@@ -145,11 +145,14 @@ def test_engine(tmp_path):
         main = xml(z.read("word/document.xml"))
         assert not xp(main, "//w:drawing | //w:pict")
         assert "Figure 1 Original caption" in word_text(main)
-        assert "[待人工插入图谱" in word_text(main)
+        assert "IP999 目的 Purpose" in word_text(main)
+        assert not any(marker in word_text(main) for marker in ("IPXXX", "[待补录]", "[待人工补录", "[待人工插入图谱"))
+        assert sop.tables[0].rows[1].cells[0].text == "HPLC *"
         assert not any(n.startswith("word/media/") for n in z.namelist())
         assert xp(main, "//w:highlight[@w:val='yellow']")
         assert "Existing reviewer comment" in word_text(xml(z.read("word/comments.xml")))
     record = Document(bundle["paths"]["record"])
+    assert record.tables[0].cell(1, 0).text == "HPLC"
     assert record.tables[0].cell(1, 1).text == "Mock A"
     original = Document(tmp_path / "workspace/templates/sop/Protein Content R01.docx")
     assert record.tables[0].cell(1, 2).text == original.tables[0].cell(1, 2).text
@@ -229,6 +232,138 @@ def test_qa_detects_changed_link_and_document_pair():
     assert {w["code"] for w in cross_check(maps, decisions, outputs, metadata)} == {
         "document_number_mismatch", "linked_value_mismatch"
     }
+
+
+def test_decimal_evidence_whole_numbers_grouping_ranges_and_steps():
+    from decimal import Decimal
+    from cdmo_sop.worker import _number_values
+    assert _number_values("1. Add 10.0\n2) Hold 20-30\n（3）Read 1,000") == {
+        Decimal(10), Decimal(20), Decimal(30), Decimal(1000)
+    }
+    assert _number_values("10 1000 20–30") == _number_values("（1）10.0 1,000 20-30")
+    assert _number_values("-20--10 0,5 +0.5") == {Decimal(-20), Decimal(-10), Decimal("0.5")}
+
+
+def test_source_order_caption_header_image_search_and_long_table(tmp_path):
+    from cdmo_sop.source_parser import read_source
+    doc = Document()
+    doc.sections[0].header.add_table(1, 1, doc.sections[0].page_width).cell(0, 0).text = "Header Flow rate"
+    doc.add_heading("Conditions", 1)
+    doc.add_paragraph("表 1 Parameters", style="Caption")
+    grid(doc, [["名称 Name", "流速 Flow rate"]] + [["流动相", str(i)] for i in range(35)])
+    doc.add_heading("Confirmation", 1)
+    doc.add_picture(BytesIO(base64.b64decode(PNG)))
+    saved = tmp_path / "source.docx"
+    doc.save(saved)
+    source = docx_source(saved)
+    table = source["items"]["REPORT:T1"]
+    assert source["outline"].index("REPORT:T1") < source["outline"].index("REPORT:P3")
+    assert table["title"] == "表 1 Parameters" and table["section_path"] == ["Conditions"]
+    assert table["header_preview"] == ["名称 Name", "流速 Flow rate"]
+    assert source["items"]["REPORT:P4"]["has_images"]
+    assert "Header Flow rate" in source["items"]["REPORT:H1:T1:R1"]["text"]
+    assert read_source(source, "search", keywords=["流速", "header"])["items"][0]["source_ref"] == "REPORT:H1:T1:R1"
+    first = read_source(source, "table", 1)
+    assert len(first["items"]) == 20 and first["next_offset"] == 20
+    assert len(read_source(source, "table", 1, limit=99)["items"]) == 30
+
+
+def test_blank_shading_native_comments_and_legacy_text_rejected(tmp_path):
+    import pytest
+    from cdmo_sop.sop_writer import write_document
+    from cdmo_sop.template_inspector import inspect_template
+    template = tmp_path / "blank SOP.docx"
+    document = Document()
+    table = grid(document, [["名称 Name", "值 Value"], ["Flow", "old value"]])
+    table.cell(1, 1).add_paragraph("old paragraph")
+    document.save(template)
+    maps = inspect_template(template, "sop")
+    position = next(s for s in maps["slots"] if s["address"] == [0, 1, 1])
+    out = tmp_path / "draft.docx"
+    write_document(template, maps, {position["slot_id"]: {"action": "missing_manual", "missing_reason": "conflict",
+                   "source_refs": ["REPORT:P1", "PPT1:S1"]}}, {"project_code": "PX3B"}, out)
+    validate_word(out)
+    with ZipFile(out) as package:
+        main = xml(package.read("word/document.xml"))
+        target = xp(main, "//w:tr[2]/w:tc[2]")[0]
+        assert not word_text(target).strip()
+        assert len(xp(target, "./w:p")) == 1
+        assert xp(target, "./w:tcPr/w:shd/@w:fill") == ["FFF200"]
+        assert xp(target, ".//w:highlight/@w:val") == ["yellow"]
+        assert xp(target, "./w:p/w:commentRangeStart")
+        assert "conflict | 来源 REPORT:P1、PPT1:S1" in word_text(xml(package.read("word/comments.xml")))
+    broken = Document()
+    broken.add_paragraph("[待人工补录：旧占位符]")
+    broken.save(out)
+    with pytest.raises(ValueError, match="SOP placeholder"):
+        validate_word(out)
+
+
+def test_config_loaded_on_match_and_record_r02(tmp_path, monkeypatch):
+    from cdmo_sop.rules import load_rules
+    from cdmo_sop.worker import _metadata
+    config = tmp_path / "rules.json"
+    config.write_text('{"methods":{"custom-method":"匹配自定义检测"},"default_record_suffix":"-R02"}',
+                      encoding="utf-8")
+    monkeypatch.setenv("CDMO_SOP_RULES_PATH", str(config))
+    assert docx_source(make_rule_report(tmp_path))["method"] == "custom-method"
+    result = _metadata({"project_code": "PX3B", "sop_doc_no": "SOP(C)-QC-PX3B-1-009",
+                        "record_template_docx": "record.docx"}, tmp_path / "x.docx", load_rules())
+    assert result["record_doc_no"] == "SOP(C)-QC-PX3B-1-009-R02"
+
+
+def make_rule_report(root):
+    doc = Document()
+    doc.add_heading("匹配自定义检测", 1)
+    path = root / "method.docx"
+    doc.save(path)
+    return path
+
+
+def test_worker_event_cursor_sends_delta_only(tmp_path):
+    args = make_cases(tmp_path)
+    engine = Engine(tmp_path)
+    session = engine.run("sop_open_session", args, "owner")
+    assert [e["seq"] for e in session["new_events"]] == [1]
+    run = {"run_id": session["result"]["run_id"]}
+    read = engine.run("sop_read_source", {**run, "file_alias": "REPORT", "mode": "outline"},
+                      "owner", event_after=1)
+    assert [e["seq"] for e in read["new_events"]] == [2]
+    assert "decisions" not in read["snapshot"] and "templates" not in read["snapshot"]
+
+
+def test_ppt_groups_smartart_images_and_explicit_table_pagination(tmp_path):
+    from cdmo_sop.source_parser import DGM, MC, read_source
+    original = tmp_path / "fixture.pptx"
+    ppt_fixture(original)
+    with ZipFile(original) as package:
+        entries = {name: package.read(name) for name in package.namelist()}
+    slide_name = "ppt/slides/slide9.xml"
+    slide = entries[slide_name].decode()
+    many = "".join(f"<a:tr><a:tc><a:txBody><a:p><a:r><a:t>{i}-{'x' * 160}</a:t></a:r></a:p>"
+                   "</a:txBody></a:tc></a:tr>" for i in range(34))
+    extra = (f'<p:grpSp><p:sp><p:txBody><a:p><a:r><a:t>Group flow rate</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>'
+             f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice><p:pic/></mc:Choice>'
+             f'<mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Fallback copy</a:t></a:r></a:p>'
+             f'</p:txBody></p:sp></mc:Fallback></mc:AlternateContent>'
+             f'<dgm:relIds xmlns:dgm="{DGM}" xmlns:r="{R}" r:dm="rIdB"/><a:tbl>{many}</a:tbl>')
+    entries[slide_name] = slide.replace("</p:sld>", extra + "</p:sld>").encode()
+    rel_path = "ppt/slides/_rels/slide9.xml.rels"
+    entries[rel_path] = entries[rel_path].replace(b"</Relationships>",
+        f'<Relationship Id="rIdB" Type="{R}/diagramData" Target="../diagrams/data4.xml"/></Relationships>'.encode())
+    entries["ppt/diagrams/data4.xml"] = (f'<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}"><dgm:ptLst><dgm:pt>'
+        '<dgm:t><a:p><a:r><a:t>SmartArt Signal</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>').encode()
+    with ZipFile(original, "w") as package:
+        for key, value in entries.items():
+            package.writestr(key, value)
+    source = pptx_source(original, force_ooxml=True)
+    slide = read_source(source, "slide", 1)["items"][0]
+    assert slide["has_images"] and slide["truncated"]
+    assert "Group flow rate" in slide["text"] and "SmartArt Signal" in slide["text"]
+    assert "Fallback copy" not in slide["text"]
+    key = slide["table_refs"][1]["source_ref"]
+    assert read_source(source, "table", key, offset=30)["total"] == 34
+    assert len(read_source(source, "table", key, offset=30)["items"]) == 4
 
 
 if __name__ == "__main__":

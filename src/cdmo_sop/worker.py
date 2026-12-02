@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -11,20 +12,22 @@ import secrets
 import sys
 import tempfile
 import time
+import unicodedata
 from zipfile import BadZipFile, ZipFile
 
+from .rules import MISSING_TEXT, SopRules, load_rules
 from .qa_validator import cross_check, validate_word
 from .sop_writer import write_document
-from .source_parser import docx_source, evidence_text, pptx_source
+from .source_parser import docx_source, evidence_text, pptx_source, read_source
 from .template_inspector import canvas_map, inspect_template
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN_ID = re.compile(r"[a-f0-9]{24}")
 UPLOAD_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
-PROJECT = re.compile(r"IP\d{3,}", re.I)
-DOC_NUMBER = re.compile(r"SOP\([A-Z]\)-[A-Z]+-IP\d+-\d+-\d+(?:-R01)?", re.I)
-REPORT_NUMBER = re.compile(r"TR\(G\)-AD-IP\d+-\d+-\d+", re.I)
-NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9])[-+]?\d+(?:[.,]\d+)?")
+NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9])[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|"
+                          r"\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][-+]?\d+)?")
+STEP_PREFIX = re.compile(r"(?m)^\s*(?:\(\d+\)|\d+[)．、]|\d+\.(?!\d))\s*")
+RANGE_SEPARATOR = re.compile(r"(?<=\d)\s*-\s*(?=[+-]?\d)")
 TOOLS = {"sop_list_assets", "sop_open_session", "sop_read_source", "sop_get_template_map",
          "sop_fill_slot", "sop_finalize_bundle"}
 MAX_PACKAGE_BYTES = 75 * 1024 * 1024
@@ -148,33 +151,36 @@ def _counts(state, maps):
     return result
 
 
-def _snapshot(state, maps):
+def _snapshot(state, maps, *, full):
     return {"run_id": state["run_id"], "project_code": state["meta"]["project_code"],
             "status": state["status"], "document_numbers": {role: state["meta"].get(role + "_doc_no") for role in maps},
-            "templates": {role: canvas_map(tm) for role, tm in maps.items()},
-            "decisions": state["decisions"], "counts": _counts(state, maps), "qa": state.get("qa"),
+            **({"templates": {role: canvas_map(tm) for role, tm in maps.items()},
+                "decisions": state["decisions"]} if full else {}),
+            "counts": _counts(state, maps), "qa": state.get("qa"),
             "last_event_id": len(state["events"])}
 
 
-def _envelope(state, maps, result):
-    return {"result": result, "snapshot": _snapshot(state, maps), "events": state["events"]}
+def _envelope(state, maps, result, event_after=0):
+    return {"result": result, "snapshot": _snapshot(state, maps, full=event_after == 0),
+            "new_events": state["events"][event_after:]}
 
 
-def _metadata(args, report):
+def _metadata(args, report, rules):
     project = str(args.get("project_code", "")).upper()
-    if not PROJECT.fullmatch(project):
-        raise ValueError("project_code must be a concrete IP project code")
+    if not rules.project.fullmatch(project):
+        raise ValueError("project_code must match the configured project identifier format")
     result = {"project_code": project}
     for kind in ("sop", "record"):
         key = kind + "_doc_no"
         value = str(args.get(key, "")).strip().upper()
-        if value and (not DOC_NUMBER.fullmatch(value) or value.endswith("-R01") != (kind == "record")):
+        match = rules.document.fullmatch(value)
+        if value and (not match or bool(match["record"]) != (kind == "record")):
             raise ValueError(f"Invalid {key}; provide the document identifier without the version")
         if value:
             result[key] = value
     if "sop_doc_no" in result and args.get("record_template_docx") and "record_doc_no" not in result:
-        result["record_doc_no"] = result["sop_doc_no"] + "-R01"
-    found = REPORT_NUMBER.search(report.name)
+        result["record_doc_no"] = result["sop_doc_no"] + rules.default_record_suffix
+    found = rules.report.search(report.name)
     if found:
         result["report_doc_no"] = found[0]
     return result
@@ -195,7 +201,17 @@ def _assert_slot(template, sid):
 
 def _number_values(value):
     strings = [value] if isinstance(value, str) else [c for row in value for c in row]
-    return {part.group().lstrip("+").replace(",", ".") for s in strings for part in NUMBER_TOKEN.finditer(s)}
+    numbers = set()
+    for string in strings:
+        text = unicodedata.normalize("NFKC", string).replace("−", "-")
+        text = RANGE_SEPARATOR.sub(" – ", STEP_PREFIX.sub("", text))
+        for match in NUMBER_TOKEN.finditer(text):
+            token = match[0]
+            if "," in token:
+                token = token.replace(",", "") if re.fullmatch(
+                    r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[eE][+-]?\d+)?", token) else token.replace(",", ".")
+            numbers.add(Decimal(token))
+    return numbers
 
 
 def _check_text(value, field, maximum):
@@ -240,13 +256,16 @@ def _decision(state, maps, sources, target, slot, args):
         if slot.get("default") != "keep_template":
             raise ValueError("Only static template slots may keep existing text")
         return {"action": action}
-    if slot["kind"] == "header_footer":
+    if slot["kind"] in {"header_footer", "metadata"}:
         raise ValueError("Document metadata is supplied when opening a run")
     if action == "missing_manual":
         reason = _check_text(args.get("missing_reason", ""), "missing_reason", 350)
         if not reason:
             raise ValueError("missing_reason is required")
-        return {"action": action, "missing_reason": reason}
+        refs = list(dict.fromkeys(args.get("source_refs", [])))
+        if len(refs) > 12 or any(ref not in sources.get(ref.split(":", 1)[0], {}).get("items", {}) for ref in refs):
+            raise ValueError("Use valid source_refs to document missing or conflicting evidence")
+        return {"action": action, "missing_reason": reason, **({"source_refs": refs} if refs else {})}
     if action != "fill":
         raise ValueError("Unknown slot action")
     if slot.get("default") == "keep_template":
@@ -285,14 +304,18 @@ def _decision(state, maps, sources, target, slot, args):
         value = _check_text(value, "content", 4500)
         if not value:
             raise ValueError("Use missing_manual for empty content")
+    values = [value] if isinstance(value, str) else [c for row in value for c in row]
+    if any(MISSING_TEXT.search(cell) for cell in values):
+        raise ValueError("Use missing_manual instead of inserting placeholder text")
     unmatched = _number_values(value) - _number_values("\n".join(evidence))
     if unmatched:
-        raise ValueError("Method numbers require direct source evidence: " + ", ".join(sorted(unmatched)[:8]))
+        raise ValueError("Method numbers require direct source evidence: " + ", ".join(str(item) for item in sorted(unmatched)[:8]))
     return {**change, "content": value, "source_refs": refs, **({"source_quote": quote} if quote else {})}
 
 
 class Engine:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, rules=None):
+        self.rules = rules or load_rules()
         self.root = Path(root).resolve()
         self.inputs = self.root / "workspace/input"
         self.templates = self.root / "workspace/templates/sop"
@@ -329,14 +352,14 @@ class Engine:
         for file in assets.values():
             check_package(file)
         hashes = {role: checksum(file) for role, file in assets.items()}
-        sources = {role: (docx_source(file) if role == "REPORT" else pptx_source(file, role))
+        sources = {role: (docx_source(file, rules=self.rules) if role == "REPORT" else pptx_source(file, role, rules=self.rules))
                    for role, file in assets.items() if role == "REPORT" or role.startswith("PPT")}
-        maps = {role: inspect_template(file, role) for role, file in assets.items() if role in {"sop", "record"}}
+        maps = {role: inspect_template(file, role, rules=self.rules) for role, file in assets.items() if role in {"sop", "record"}}
         _assert_identity(sources["REPORT"], maps)
         for alias in sources:
             if alias != "REPORT":
                 _assert_identity(sources[alias], {"report": sources["REPORT"]})
-        meta = _metadata(args, assets["REPORT"])
+        meta = _metadata(args, assets["REPORT"], self.rules)
         if any(checksum(file) != hashes[role] for role, file in assets.items()):
             raise ValueError("An input changed while opening the session")
         run_id = secrets.token_hex(12)
@@ -344,7 +367,7 @@ class Engine:
         folder.mkdir(parents=True)
         state = {"version": 1, "run_id": run_id, "owner": owner, "meta": meta, "status": "draft",
                  "assets": {role: file.relative_to(self.root).as_posix() for role, file in assets.items()},
-                 "hashes": hashes, "decisions": {role: {} for role in maps}, "events": []}
+                 "hashes": hashes, "rules": self.rules.data, "decisions": {role: {} for role in maps}, "events": []}
         _event(state, "session_opened", {"sources": [{"alias": key, "name": data["name"]} for key, data in sources.items()]})
         write_json(folder / "template_map.json", maps)
         write_json(folder / "sources.json", sources)
@@ -352,7 +375,7 @@ class Engine:
         return _envelope(state, maps, {"run_id": run_id, "status": "draft", "source_aliases": list(sources),
                                        "targets": list(maps), "counts": _counts(state, maps)})
 
-    def run(self, tool, args, owner):
+    def run(self, tool, args, owner, *, event_after=0):
         if tool not in TOOLS:
             raise ValueError("Unknown SOP tool")
         if tool == "sop_list_assets":
@@ -373,6 +396,9 @@ class Engine:
             state = read_json(folder / "state.json")
             if state["owner"] != owner:
                 raise ValueError("SOP run belongs to another session")
+            if not isinstance(event_after, int) or not 0 <= event_after <= len(state["events"]):
+                raise ValueError("Invalid SOP event cursor")
+            rules = SopRules(state["rules"]) if "rules" in state else self.rules
             files = {role: (self.root / file).resolve() for role, file in state["assets"].items()}
             if any(not self._allowed_existing_asset(role, file)
                    or not file.is_file() or checksum(file) != state["hashes"][role] for role, file in files.items()):
@@ -381,7 +407,7 @@ class Engine:
             if tool == "sop_open_session":
                 result = {"run_id": run_id, "status": state["status"], "source_aliases": [k for k in files if k not in maps],
                           "targets": list(maps), "counts": _counts(state, maps), "resumed": True}
-                return _envelope(state, maps, result)
+                return _envelope(state, maps, result, event_after)
             if tool in {"sop_get_template_map", "sop_read_source"}:
                 if args.get("offset", 0) < 0 or args.get("limit", 1) < 1 or args.get("text_offset", 0) < 0:
                     raise ValueError("Use nonnegative offsets and a positive limit")
@@ -398,22 +424,22 @@ class Engine:
                                     "total_slots": len(slots), "slots": slots[offset:offset + limit],
                                     "next_offset": offset + limit if offset + limit < len(slots) else None,
                                     "counts": _counts(state, maps)[role]}
-                return _envelope(state, maps, result)
+                return _envelope(state, maps, result, event_after)
             if tool == "sop_finalize_bundle":
-                return self._finalize(state, maps, files, folder)
+                return self._finalize(state, maps, files, folder, rules, event_after)
             if state["status"] != "draft":
                 raise ValueError("This run has already been finalized")
             sources = read_json(folder / "sources.json")
             if tool == "sop_read_source":
-                from .source_parser import read_source
                 alias = args["file_alias"].upper()
                 if alias not in sources:
                     raise ValueError("Unknown source alias")
                 result = read_source(sources[alias], args["mode"], args.get("index_or_range"),
-                                     offset=args.get("offset", 0), limit=args.get("limit", 4),
-                                     keyword=args.get("keyword"), text_offset=args.get("text_offset", 0))
+                                     offset=args.get("offset", 0), limit=args.get("limit"),
+                                     keyword=args.get("keyword"), keywords=args.get("keywords"),
+                                     text_offset=args.get("text_offset", 0), rules=rules)
                 summary = [{"source_ref": item["source_ref"], "kind": item["kind"],
-                            "text": (item.get("text") or item.get("notes", ""))[:220], "revision_pending": item["revision_pending"]}
+                            "text": (item.get("text") or item.get("notes", ""))[:220], "revision_pending": item["revision_pending"], "has_images": item.get("has_images", False)}
                            for item in result["items"]]
                 _event(state, "source_read", {"file_alias": alias, "items": summary})
             else:
@@ -424,33 +450,33 @@ class Engine:
                 slot = _assert_slot(maps[target], sid)
                 decision = _decision(state, maps, sources, target, slot, args)
                 if state["decisions"][target].get(sid) == decision:
-                    return _envelope(state, maps, {"slot_id": sid, "target": target, "unchanged": True})
+                    return _envelope(state, maps, {"slot_id": sid, "target": target, "unchanged": True}, event_after)
                 state["decisions"][target][sid] = decision
                 _event(state, "slot_updated", {"target": target, "slot_id": sid, "label": slot["label"], **decision})
                 result = {"slot_id": sid, "target": target, "action": decision["action"]}
             write_json(folder / "state.json", state)
-            return _envelope(state, maps, result)
+            return _envelope(state, maps, result, event_after)
 
-    def _finalize(self, state, maps, files, folder):
+    def _finalize(self, state, maps, files, folder, rules, event_after):
         if state["status"] != "draft":
-            return _envelope(state, maps, state["qa"])
+            return _envelope(state, maps, state["qa"], event_after)
         unclosed = {role: [slot["slot_id"] for slot in tm["slots"]
                            if not slot["protected"] and not slot.get("default")
                            and slot["slot_id"] not in state["decisions"][role]]
                     for role, tm in maps.items()}
         if any(unclosed.values()):
-            return _envelope(state, maps, {"status": "pending_slots", "unclosed_slots": unclosed})
+            return _envelope(state, maps, {"status": "pending_slots", "unclosed_slots": unclosed}, event_after)
         outputs = {}
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=folder) as temp:
             stage = Path(temp)
             output_names = {"sop": "SOP.docx", "record": "R01.docx"}
             for role, tm in maps.items():
                 dest = stage / output_names[role]
-                outputs[role] = write_document(files[role], tm, state["decisions"][role], state["meta"], dest)
-                validate_word(dest)
+                outputs[role] = write_document(files[role], tm, state["decisions"][role], state["meta"], dest, rules=rules)
+                validate_word(dest, rules=rules)
             if any(checksum(file) != state["hashes"][role] for role, file in files.items()):
                 raise ValueError("An input changed while generating the bundle")
-            warnings = cross_check(maps, state["decisions"], outputs, state["meta"])
+            warnings = cross_check(maps, state["decisions"], outputs, state["meta"], rules=rules)
             missing = [{"target": role, **item} for role, product in outputs.items() for item in product["missing"]]
             # A document is only eligible for publication once the state commit below succeeds.
             for role in maps:
@@ -463,15 +489,15 @@ class Engine:
             _event(state, "bundle_finalized", {"status": result["status"], "missing_count": len(missing),
                                                "warning_count": len(warnings)})
             write_json(folder / "state.json", state)
-        return _envelope(state, maps, result)
+        return _envelope(state, maps, result, event_after)
 
 
 def main():
-    engine = Engine(os.environ.get("CDMO_SOP_WORKSPACE_ROOT") or ROOT)
+    engine = Engine(os.environ.get("CDMO_SOP_WORKSPACE_ROOT") or os.environ.get("CDMO_WORKSPACE_ROOT") or ROOT)
     for line in sys.stdin:
         try:
             request = json.loads(line)
-            answer = engine.run(request["tool"], request["args"], request["owner"])
+            answer = engine.run(request["tool"], request["args"], request["owner"], event_after=request.get("event_after", 0))
             response = {"ok": True, **answer}
         except (ValueError, KeyError, OSError, BadZipFile, RuntimeError) as exc:
             response = {"ok": False, "error": str(exc).replace(str(engine.root), "<workspace>")[:420]}

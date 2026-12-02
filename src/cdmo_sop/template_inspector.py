@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from zipfile import ZipFile
 
+from .rules import load_rules
 from .source_parser import method_identity, revision, style_names, w, word_heading, word_text, xml, xp
 
 RUNTIME = re.compile(
@@ -15,19 +16,22 @@ CHECK = re.compile(r"[□☐☑☒√✓]|_{2,}|^\s*(?:rpm|min|mL|μL)(?:\s+(?:r
 FIXED = re.compile(r"职责|responsibilit|分发|distribution|签名|signature|变更历史|revision history|brief description", re.I)
 CAPTION = re.compile(r"^(?:图\s*\d|fig(?:ure)?\.?\s*\d)", re.I)
 NOTE = re.compile(r"^\s*(?:备注|注[:：]|note\b)", re.I)
-NUMBER = re.compile(r"SOP\([A-Z]\)-[A-Z]+-IP(?:XXX|\d+)-\d+-(?:XXX|\d+)(?:-R\d+)?", re.I)
 META = re.compile(r"文件编号|文件号|document\s*(?:no|number)|版本号|revision|文件名称|document\s+title", re.I)
 PROCEDURE = re.compile(r"操作步骤|operation procedure|配制过程|preparation procedure|限度|criterion|criteria", re.I)
 HEADER_COLUMN = re.compile(r"名称|厂家|品牌|型号|规格|货号|配制|组成|时间|流速|流动相|参数|级别|类型|序号|编号|备注|"
-                           r"name|manufacturer|brand|model|spec|catalog|preparation|time|flow|phase|parameter|grade|type|no\.|comment", re.I)
+                           r"name|manufacturer|brand|model|spec|catalog|preparation|time|flow|phase|parameter|grade|type|no\.|comment|"
+                           r"\b[AB]\s*%|曲线|curve|进样|体积|针数|volume|injection|限度|标准|criteria|储存|storage|"
+                           r"有效期|expiry|波长|wavelength|柱温|temperature|梯度|gradient|质谱|离子|扫描|m/z|"
+                           r"scan|mass|ion|step|步骤", re.I)
 SHARED = [
+    ("ms", r"质谱|mass\s*spectrom|离子源|扫描模式|毛细管|锥孔|去溶剂|\bMS\b"),
     ("equipment", r"关键设备|critical equipment|equipment"),
     ("consumables", r"耗材|consum|色谱柱|\bcolumn\b"),
     ("reagents", r"关键试剂|critical reagent"),
     ("solutions", r"溶液|试液|solutions?|mobile phase"),
     ("preparation", r"样品处理|样品制备|sample preparation|蛋白变性还原|烷基化|酶切"),
     ("system_suitability", r"系统适用性|system suitability|\bSST\b"),
-    ("chromatography", r"色谱条件|chromatographic|洗脱梯度|elution gradient|instrument operation"),
+    ("chromatography", r"色谱条件|chromatographic|洗脱梯度|elution gradient|gradient|instrument operation|方法参数|method parameters"),
     ("sequence", r"进样序列|injection sequence"),
     ("calculation", r"数据处理|data processing|calculation|计算"),
 ]
@@ -60,14 +64,15 @@ def _same_row_shape(cells, columns):
     return len(cells) == columns and not any(xp(c, "./w:tcPr/w:vMerge | ./w:tcPr/w:gridSpan") for c in cells)
 
 
-def inspect_template(path, role=None):
+def inspect_template(path, role=None, *, rules=None):
+    rules = rules or load_rules()
     with ZipFile(path) as package:
         main = xml(package.read("word/document.xml"))
         body = main.find(w("body"))
         styles = style_names(package)
         contents = [word_text(p) for p in body.findall(w("p"))[:12]]
         name = path.stem.casefold()
-        inferred = "record" if re.search(r"-r01|记录|檢驗紀錄|record\b", name) else None
+        inferred = "record" if re.search(r"-r\d{2,}(?!\d)|记录|檢驗紀錄|record\b", name) else None
         first_body = " ".join(contents)
         if inferred is None and re.search(r"样品信息|sample information|实验室信息", first_body, re.I):
             inferred = "record"
@@ -91,7 +96,7 @@ def inspect_template(path, role=None):
             header = xml(package.read(part))
             for j, paragraph in enumerate(xp(header, ".//w:p")):
                 value = word_text(paragraph).strip()
-                if value and (META.search(value) or NUMBER.search(value) or "IPXXX" in value):
+                if value and (META.search(value) or rules.document_template.search(value) or rules.placeholder.search(value)):
                     add("header_footer", value[:90], [j], part=part, preview=value[:220],
                         default="keep_template")
 
@@ -114,6 +119,8 @@ def inspect_template(path, role=None):
                 if word_heading(block, styles) or (len(value) < 100 and re.fullmatch(r"目的|范围|职责|参考资料|记录|变更历史", value)):
                     section = value or section
                     recent.clear()
+                    if value and not revision(block) and not has_control(block):
+                        add("metadata", value[:90], [idx], preview=value[:220], default="keep_template")
                     continue
                 if not value:
                     if role == "record" and not xp(block, "./w:pPr/w:sectPr"):
@@ -122,7 +129,7 @@ def inspect_template(path, role=None):
                 recent.append(value[:140])
                 if has_figure(block):
                     continue
-                if revision(block):
+                if revision(block) or has_control(block):
                     add("runtime_blank_preserve", "含待定修订", [idx])
                 elif role == "record":
                     if CHECK.search(value) or has_control(block) or RUNTIME.search(value):
@@ -156,12 +163,14 @@ def inspect_template(path, role=None):
                     and not has_control(block) and not has_figure(block)
                     and not xp(block, ".//w:bookmarkStart | .//w:commentRangeStart")
                 )
+                record_group = group(f"{label} {section}")
+                key_is_data = record_group in {"chromatography", "sequence", "ms"} and bool(
+                    re.search(r"时间|步骤|time|step|序号|serial|A\s*%|B\s*%", headers[0], re.I))
                 if list_table:
                     add("table_list", label[:90], [idx], headers=headers, data_end=tail,
                         preview=values[1:3], sync_group=group(label) or group(section),
                         preserve_critical=[i for i, cell in enumerate(values[1]) if "*" in cell])
                     continue
-                record_group = group(label) or group(section)
                 is_equipment_grid = record_group in {"equipment", "consumables", "reagents", "solutions"}
                 for r, row in enumerate(rows):
                     for c, cell in enumerate(row.findall(w("tc"))):
@@ -182,9 +191,9 @@ def inspect_template(path, role=None):
                                                  for m in xp(cell, "./w:tcPr/w:vMerge"))
                         unsafe = merge_continuation or has_control(cell) or revision(cell)
                         if role == "record":
-                            document_link = c == 1 and bool(NUMBER.search(value)) and "IPXXX" in value
+                            document_link = c == 1 and bool(rules.document_template.search(value))
                             field = c == 1 and bool(PROCEDURE.search(row_key)) and bool(record_group)
-                            allowed = (not unsafe and not fixed and bool(value) and not CHECK.search(value)
+                            allowed = (not unsafe and not fixed and not CHECK.search(value)
                                        and (document_link or not RUNTIME.search(label_cell + " " + row_key)
                                             and (field or is_equipment_grid and r > 0 and bool(HEADER_COLUMN.search(label_cell)))))
                             if document_link and allowed:
@@ -195,12 +204,12 @@ def inspect_template(path, role=None):
                                 add("runtime_blank_preserve", cell_label or "现场记录", address)
                         elif unsafe:
                             add("runtime_blank_preserve", cell_label or "受保护单元格", address)
-                        elif fixed or c == 0 or r == 0 and len(headers) > 2 or not value and r == 0:
+                        elif fixed or (c == 0 and not (key_is_data and r > 0)) or (r == 0 and (len(headers) > 2 or not value)):
                             add("table_kv", cell_label or "模板保留", address, default="keep_template")
                         else:
                             add("table_kv", cell_label or "表格参数", address, preview=value[:220],
                                 sync_group=group(label) or group(section))
-        method = method_identity(path.stem) or next((m for t in contents if (m := method_identity(t))), None)
+        method = method_identity(path.stem, rules=rules) or next((m for t in contents if (m := method_identity(t, rules=rules))), None)
     return {"role": role, "name": path.name, "slots": slots, "tables": tables, "method": method}
 
 

@@ -163,17 +163,24 @@ export function createBoard(store) {
     return origin + route + '?' + query;
   }
 
-  async function update(snapshot, events) {
+  async function update(snapshot, fresh) {
     const id = snapshot.run_id;
     if (!/^[a-f0-9]{24}$/.test(id)) throw new Error('Invalid SOP run ID');
     const run = runs.get(id) ?? {token: randomBytes(24).toString('hex'), events: [], clients: new Set()};
     if (!run.snapshot || run.snapshot.last_event_id < snapshot.last_event_id) {
+      const events = [...run.events, ...fresh];
+      if (events.length !== snapshot.last_event_id || fresh.some((event, index) =>
+        event.seq !== run.events.length + index + 1)) throw new Error('Non-contiguous SOP event checkpoint');
       const lineLog = events.map(event => JSON.stringify(event)).join('\n') + '\n';
-      // The worker checkpoint is authoritative. Rebuild the journal after a crash without repeating IDs.
       await atomicWrite(path.join(store, id, 'events.jsonl'), lineLog);
-      const fresh = events.slice(run.events.length);
+      const decisions = snapshot.decisions ?? run.snapshot.decisions;
+      if (!snapshot.decisions) {
+        for (const {type, target, slot_id, seq, time, label, ...change} of fresh) {
+          if (type === 'slot_updated') decisions[target][slot_id] = change;
+        }
+      }
       run.events = events;
-      run.snapshot = snapshot;
+      run.snapshot = {...run.snapshot, ...snapshot, decisions};
       for (const event of fresh) for (const client of run.clients) emit(client, event);
     }
     runs.set(id, run);
@@ -181,8 +188,8 @@ export function createBoard(store) {
     return urlFor(id, '/');
   }
 
-  async function publish(snapshot, events, paths) {
-    const id = snapshot.run_id;
+  async function publish(id, paths) {
+    const {snapshot, events} = runs.get(id);
     const report = await exportOfflineHtml(path.join(store, id), snapshot, events);
     const names = ['SOP.docx', ...(paths.record ? ['R01.docx'] : []), 'sop-visual-report.html'];
     runs.get(id).published = new Set(names);
@@ -199,6 +206,7 @@ export function createBoard(store) {
   return {
     update,
     publish,
+    cursor: id => runs.get(id)?.events.length ?? 0,
     close() {
       for (const socket of sockets) socket.destroy();
       server.close();

@@ -1,14 +1,15 @@
 """Review drafts and fail closed on invalid document packages."""
 from collections import Counter
-import re
 from zipfile import ZipFile
 
 from docx import Document
 
+from .rules import MISSING_TEXT, load_rules
 from .source_parser import R, relations, w, word_text, xml, xp
 
 
-def validate_word(path):
+def validate_word(path, *, rules=None):
+    rules = rules or load_rules()
     Document(path)
     with ZipFile(path) as package:
         if package.testzip():
@@ -20,9 +21,9 @@ def validate_word(path):
                 if name.startswith(("word/document.xml", "word/header", "word/footer")):
                     documents[name] = node
         for name, document in documents.items():
-            rendered = "".join(word_text(p) for p in xp(document, ".//w:p"))
-            if re.search(r"IPXXX|SOP\([A-Z]\)-[A-Z]+-IP\d+-\d+-XXX", rendered, re.I):
-                raise ValueError(f"Unresolved IPXXX placeholder in {name}")
+            rendered = "\n".join(word_text(p, shape_text=True) for p in xp(document, ".//w:p"))
+            if rules.unresolved_number(rendered) or MISSING_TEXT.search(rendered):
+                raise ValueError(f"Unresolved SOP placeholder in {name}")
         main = documents["word/document.xml"]
         references = [item.get(w("id")) for item in xp(main, ".//w:commentReference")]
         if references:
@@ -41,18 +42,23 @@ def validate_word(path):
                 raise ValueError("Unbalanced Word comment anchors")
 
 
-def cross_check(maps, decisions, outputs, meta):
+def cross_check(maps, decisions, outputs, meta, *, rules=None):
+    rules = rules or load_rules()
     if "record" not in maps:
         return []
     warnings = []
     main_number = meta.get("sop_doc_no")
     record_number = meta.get("record_doc_no")
-    if main_number and record_number and record_number.upper() != main_number.upper() + "-R01":
+    record_match = rules.document.fullmatch(record_number) if record_number else None
+    suffix = record_match["record"] if record_match else None
+    if main_number and record_number and (not suffix or record_number.upper() != main_number.upper() + suffix.upper()):
         warnings.append({"code": "document_number_mismatch", "message": "SOP 与 R01 文件编号不匹配"})
-    if meta.get("project_code") and any(number and meta["project_code"] not in number.upper()
-                                       for number in (main_number, record_number)):
+    main_match = rules.document.fullmatch(main_number) if main_number else None
+    if meta.get("project_code") and any(match and match["project"].upper() != meta["project_code"].upper()
+                                       for match in (main_match, record_match)):
         warnings.append({"code": "project_mismatch", "message": "文件编号与项目号不匹配"})
     sop = outputs["sop"]["written"]
+    sop_slots = {s["slot_id"]: s for s in maps.get("sop", {}).get("slots", [])}
     record = outputs["record"]["written"]
     for slot in maps["record"]["slots"]:
         sid = slot["slot_id"]
@@ -68,7 +74,12 @@ def cross_check(maps, decisions, outputs, meta):
         if selector and isinstance(expected, list):
             ri, ci = selector
             expected = expected[ri - 1][ci - 1] if ri <= len(expected) and ci <= len(expected[ri - 1]) else None
-        if expected != record[sid]:
+        actual = record[sid]
+        if (selector and selector[0] == 1 and selector[1] - 1 in sop_slots.get(linked, {}).get("preserve_critical", [])
+                and isinstance(expected, str) and isinstance(actual, str)):
+            expected = expected.rstrip().removesuffix("*").rstrip()
+            actual = actual.rstrip().removesuffix("*").rstrip()
+        if expected != actual:
             warnings.append({"code": "linked_value_mismatch", "slot_id": sid,
                              "message": "与主 SOP 参数不一致", "linked_sop_slot_id": linked})
     return warnings

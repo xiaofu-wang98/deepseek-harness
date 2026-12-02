@@ -1,0 +1,64 @@
+{
+  "project_pattern": "[A-Z][A-Z0-9]*\\d[A-Z0-9]*",
+  "project_placeholder": "IPXXX",
+  "document_pattern": "SOP\\([A-Z]\\)-[A-Z]+-(?P<project>{project})-\\d+-(?:\\d+)(?P<record>-R\\d{2,})?",
+  "document_template_pattern": "SOP\\([A-Z]\\)-[A-Z]+-(?P<project>{template_project})-\\d+-(?:XXX|\\d+)(?P<record>-R\\d{2,})?",
+  "report_pattern": "TR\\([A-Z]\\)-AD-(?P<project>{project})-\\d+-\\d+",
+  "report_template_pattern": "TR\\([A-Z]\\)-AD-(?P<project>{template_project})-\\d+-(?:XXX|\\d+)",
+  "default_record_suffix": "-R01",
+  "methods": {
+    "peptide-mapping": "肽图|peptide\\s+mapping",
+    "intact-reduced-mass": "(?:完整|还原|亚基)分子量|(?:intact|reduced|subunit)\\s+(?:molecular\\s+)?mass",
+    "sec": "\\bSEC(?:-HPLC|-UPLC)?\\b|分子排阻|体积排阻|size[- ]exclusion",
+    "icief-cief": "\\b(?:i?cief)\\b|毛细管等电聚焦|capillary\\s+isoelectric\\s+focusing",
+    "ce-sds": "\\bCE[-\\s]?SDS\\b|毛细管.*凝胶电泳",
+    "n-glycan": "N[-\\s]?(?:糖谱|糖型|糖基化|glycans?|glycosylation)|寡糖图谱",
+    "polysorbate-80": "聚山梨酯\\s*(?:80|８０)|polysorbate\\s*(?:80|８０)",
+    "protein-content": "蛋白质含量|蛋白含量|protein\\s+(?:content|concentration)",
+    "charge-variants": "电荷(?:异构体|变体|变异体)|charge\\s+(?:isoforms?|variants?)"
+  },
+  "search_synonyms": [
+    [
+      "色谱柱",
+      "column"
+    ],
+    [
+      "流动相",
+      "mobile phase"
+    ],
+    [
+      "梯度",
+      "gradient"
+    ],
+    [
+      "流速",
+      "flow rate"
+    ],
+    [
+      "柱温",
+      "column temperature"
+    ],
+    [
+      "质谱",
+      "MS",
+      "mass spectrometry"
+    ],
+    [
+      "进样量",
+      "injection volume"
+    ],
+    [
+      "系统适用性",
+      "system suitability",
+      "SST"
+    ],
+    [
+      "保留时间",
+      "retention time"
+    ],
+    [
+      "峰面积",
+      "peak area"
+    ]
+  ]
+}

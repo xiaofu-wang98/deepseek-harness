@@ -16,6 +16,8 @@ class Comments:
         self.next_id = 1 + max((int(c.get(w("id"))) for c in self.root.findall(w("comment"))), default=-1)
 
     def add(self, paragraph, first, last, text):
+        if first.getparent() is not paragraph or last.getparent() is not paragraph:
+            raise ValueError("A Word comment must anchor to runs in its target paragraph")
         ident = str(self.next_id)
         self.next_id += 1
         self.count += 1

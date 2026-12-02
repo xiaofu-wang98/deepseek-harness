@@ -6,7 +6,7 @@ import hashlib,json,re,subprocess
 ROOT=Path(__file__).resolve().parents[1]
 version=json.loads((ROOT/'package.json').read_text(encoding='utf-8'))['version']
 files=['README.md','package.json','package-lock.json','requirements.txt','START.cmd','02_IMPORT_WORD.cmd',
-       'config/company.example.json','config/review-rules.json',
+       'config/company.example.json','config/review-rules.json','config/sop-rules.json',
        'scripts/start-harness.ps1','scripts/import-word.ps1','scripts/preprocess-light.py','scripts/package-release.py',
        'workspace/templates/sop/.gitkeep']
 for optional in ('config/release-samples.json','docs/ADQC_VALIDATION.md'):

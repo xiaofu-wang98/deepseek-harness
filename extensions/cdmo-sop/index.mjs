@@ -89,7 +89,7 @@ function createWorker(workspaceRoot) {
     return active;
   }
 
-  function call(tool, args, owner) {
+  function call(tool, args, owner, event_after = 0) {
     const result = queue.catch(() => {}).then(() => new Promise((resolve, reject) => {
       clearTimeout(idle);
       const active = start();
@@ -99,7 +99,7 @@ function createWorker(workspaceRoot) {
         reject(new Error('SOP worker request timed out; resume this run to continue'));
       }, 90_000);
       request = {reject, resolve, timeout};
-      active.stdin.write(JSON.stringify({tool, args, owner}) + '\n');
+      active.stdin.write(JSON.stringify({tool, args, owner, event_after}) + '\n');
     }));
     queue = result;
     return result;
@@ -152,13 +152,14 @@ export function apply(ctx, options = {}) {
         setMode(agent);
         const next = ordered.catch(() => {}).then(async () => {
           if (disposed) throw new Error('SOP plug-in disposed');
-          const reply = await worker.call(name, args, String(agent.session.id ?? agent.id));
+          const eventCursor = board.cursor(args.run_id ?? args.resume_run_id);
+          const reply = await worker.call(name, args, String(agent.session.id ?? agent.id), eventCursor);
           const output = reply.result;
           if (!reply.snapshot) return JSON.stringify(output);
           const id = reply.snapshot.run_id;
           let dashboard;
           try {
-            dashboard = await board.update(reply.snapshot, reply.events);
+            dashboard = await board.update(reply.snapshot, reply.new_events);
           } catch (error) {
             if (name === 'sop_finalize_bundle' && output.paths) throw error;
             return JSON.stringify({...output, dashboard_warning: '本机看板暂不可用，草稿已保存。'});
@@ -171,7 +172,7 @@ export function apply(ctx, options = {}) {
             }
           }
           if (name === 'sop_finalize_bundle' && output.paths) {
-            const published = await board.publish(reply.snapshot, reply.events, output.paths);
+            const published = await board.publish(id, output.paths);
             output.paths.replay = published.report;
             output.links = published.links;
             output.dashboard_url = dashboard;
