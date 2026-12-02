@@ -1,6 +1,7 @@
 """ADQC report review tools for the native DeepSeek Harness agent loop."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -49,6 +50,22 @@ def input_path(value: str, suffixes: tuple[str, ...] = (".docx",)) -> Path:
     return path
 
 
+def _fingerprint_signature(file):
+    stat = file.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+
+@lru_cache(maxsize=64)
+def _verified_digest(file, signature):
+    digest = hashlib.sha256()
+    with file.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if _fingerprint_signature(file) != signature:
+        raise ValueError("Source changed while its fingerprint was being checked")
+    return digest.hexdigest()
+
+
 def _owned_folder(run_id: str, owner: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{24}", run_id):
         raise ValueError("Invalid run ID")
@@ -56,9 +73,12 @@ def _owned_folder(run_id: str, owner: str) -> Path:
     state, _, _ = review.load_light_state(folder)
     if state.get("owner") != owner:
         raise ValueError("Run belongs to another session")
-    for role, source in state.get("sources", {"report": state["source"]}).items():
-        expected = state.get("hashes", {"report": state["sha256"]})[role]
-        if hashlib.sha256(Path(source).read_bytes()).hexdigest() != expected:
+    sources = state.get("sources") or {"report": state["source"]}
+    hashes = state.get("hashes") or {"report": state["sha256"]}
+    for role, source in sources.items():
+        expected = hashes[role]
+        file = Path(source)
+        if _verified_digest(file, _fingerprint_signature(file)) != expected:
             raise ValueError(f"{role} source changed; open a new run")
     return folder
 
@@ -74,7 +94,8 @@ def execute(name: str, args: dict, owner: str, runtime_budget=None):
         for path in STORE.glob("*/light_state.json"):
             try:
                 state = read_json(path)
-                if state.get("owner") == owner and state.get("version") == CURRENT_STATE_VERSION:
+                if (state.get("owner") == owner and state.get("version") == CURRENT_STATE_VERSION
+                        and not state.get("finalized_at") and not state.get("finalized")):
                     matches.append((state.get("opened_at", 0), path.parent.name))
             except (OSError, ValueError, KeyError):
                 continue
@@ -84,7 +105,7 @@ def execute(name: str, args: dict, owner: str, runtime_budget=None):
         files = [] if not input_dir.exists() else [
             {"path": path.relative_to(ROOT).as_posix(), "size": path.stat().st_size,
              "type": "excel" if path.suffix.lower() == ".xlsx" else "word"}
-            for path in sorted(input_dir.iterdir())
+            for path in sorted(input_dir.rglob("*"))
             if path.is_file() and path.suffix.lower() in {".docx", ".xlsx"}
             and path.resolve().is_relative_to(input_dir.resolve())
         ]

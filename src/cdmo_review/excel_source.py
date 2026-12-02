@@ -27,7 +27,8 @@ IDENTITY_RE = re.compile(
 RESULT_RE = re.compile(
     r"结果|理论|实测|偏差|含量|均值|平均|标准差|比值|接受标准|判定|"
     r"result|theoretical|measured|observed|mass|ppm|value|mean|average|"
-    r"\brsd\b|\bsd\b|ratio|acceptance|criterion",
+    r"\brsd\b|\bsd\b|ratio|acceptance|criterion|主峰|纯度|保留时间|峰面积|覆盖率|回收率|滴度|主成分|"
+    r"\b(?:hmw|lmw|rt|area|purity|coverage|recovery|titer)\b",
     re.I,
 )
 RESULT_NAME_RE = re.compile(r"结果|汇总|人工|result|summary|manual|final", re.I)
@@ -89,6 +90,9 @@ def _split_small_sheet(grid: list[list[str]], sheet: str) -> list[dict[str, Any]
 
 
 def _paired_rows(formula_ws, cached_ws):
+    # Worksheet dimensions can be absent or stale. Read the actual sparse row widths.
+    formula_ws.reset_dimensions()
+    cached_ws.reset_dimensions()
     for row_number, pair in enumerate(zip_longest(formula_ws.iter_rows(), cached_ws.iter_rows(), fillvalue=()), 1):
         formula_row, cached_row = pair
         yield row_number, formula_row, cached_row
@@ -97,7 +101,11 @@ def _paired_rows(formula_ws, cached_ws):
 def extract_xlsx(path: Path, prefix: str = "X01") -> dict[str, Any]:
     path = path.resolve()
     formulas_wb = load_workbook(path, data_only=False, read_only=True, keep_links=False)
-    cached_wb = load_workbook(path, data_only=True, read_only=True, keep_links=False)
+    try:
+        cached_wb = load_workbook(path, data_only=True, read_only=True, keep_links=False)
+    except Exception:
+        formulas_wb.close()
+        raise
     tables: list[dict[str, Any]] = []
     inventory: list[dict[str, Any]] = []
     limitations: list[dict[str, str]] = []
@@ -114,9 +122,13 @@ def extract_xlsx(path: Path, prefix: str = "X01") -> dict[str, Any]:
             sparse_meta: dict[tuple[int, int], dict[str, Any]] = {}
             header_hits: list[int] = []
             used_row = used_column = nonempty = formulas = missing_cache = 0
-            rows = (_paired_rows(ws, cached_ws) if compact else
-                    ((row_number, formula_row, ()) for row_number, formula_row in enumerate(ws.iter_rows(), 1)))
-            for row_number, formula_row, cached_row in rows:
+            for row_number, formula_row, cached_row in _paired_rows(ws, cached_ws):
+                width = max(used_column, len(formula_row), len(cached_row))
+                if compact and (row_number > MAX_INLINE_ROWS or width > MAX_INLINE_COLUMNS
+                                or row_number * width > MAX_INLINE_CELLS):
+                    compact = False
+                    sparse_rows.clear()
+                    sparse_meta.clear()
                 values: dict[int, str] = {}
                 for column, (cell, cached_cell) in enumerate(zip_longest(formula_row, cached_row, fillvalue=None), 1):
                     value = cell.value if cell is not None else None
@@ -126,9 +138,9 @@ def extract_xlsx(path: Path, prefix: str = "X01") -> dict[str, Any]:
                     formula = value if isinstance(value, str) and value.startswith("=") else None
                     if formula:
                         formulas += 1
-                        if compact and cached is None:
+                        if cached is None:
                             missing_cache += 1
-                        display = _text(cached) if compact and cached is not None else formula
+                        display = _text(cached) if cached is not None else formula
                     else:
                         display = _text(value)
                     values[column] = display
@@ -212,13 +224,37 @@ def extract_xlsx(path: Path, prefix: str = "X01") -> dict[str, Any]:
                            "missing_formula_cache": total_missing_cache}}
 
 
-def _row_payload(row_number: int, values: list[str], matched_terms: list[str] | None = None) -> dict[str, Any]:
+def _query_values(formula_row, cached_row):
+    values, formulas = [], {}
+    for index, (cell, cached_cell) in enumerate(zip_longest(formula_row, cached_row)):
+        original = cell.value if cell is not None else None
+        cached = cached_cell.value if cached_cell is not None else None
+        if isinstance(original, str) and original.startswith("="):
+            displayed = original if cached is None else _text(cached)
+            formulas[index] = {"formula": original, "cached_value": None if cached is None else displayed}
+        else:
+            displayed = _text(original)
+        values.append(displayed)
+    return values, formulas
+
+
+def _row_payload(row_number, values, formulas, matched_terms=None):
     result = {"row": row_number,
-              "values": [{"column": index + 1, "coordinate": f"{get_column_letter(index+1)}{row_number}", "value": value}
-                         for index, value in enumerate(values) if value]}
+              "values": [{"column": index + 1, "coordinate": f"{get_column_letter(index+1)}{row_number}",
+                          "value": value, **formulas.get(index, {})}
+                         for index, value in enumerate(values) if value or index in formulas]}
     if matched_terms is not None:
         result["matched_terms"] = matched_terms
     return result
+
+
+def _query_workbooks(path):
+    formulas = load_workbook(path.resolve(), data_only=False, read_only=True, keep_links=False)
+    try:
+        return formulas, load_workbook(path.resolve(), data_only=True, read_only=True, keep_links=False)
+    except Exception:
+        formulas.close()
+        raise
 
 
 def query_rows(path: Path, sheet: str, terms: list[str], limit: int = 40,
@@ -232,7 +268,7 @@ def query_rows(path: Path, sheet: str, terms: list[str], limit: int = 40,
         raise ValueError("raw_match_mode must be any or all")
     limit = min(80, max(1, int(limit)))
     context_rows = min(2, max(0, int(context_rows)))
-    workbook = load_workbook(path.resolve(), data_only=False, read_only=True, keep_links=False)
+    workbook, cached = _query_workbooks(path)
     try:
         if sheet not in workbook.sheetnames:
             raise ValueError(f"Unknown raw-data worksheet {sheet!r}; available: " + "；".join(workbook.sheetnames))
@@ -242,20 +278,20 @@ def query_rows(path: Path, sheet: str, terms: list[str], limit: int = 40,
         header_candidates = []
         previous: deque[dict[str, Any]] = deque(maxlen=context_rows)
         following = 0
-        for row_number, row in enumerate(ws.iter_rows(), 1):
-            values = [_text(cell.value) for cell in row]
+        for row_number, row, cached_row in _paired_rows(ws, cached[sheet]):
+            values, formulas = _query_values(row, cached_row)
             text = " ".join(value for value in values if value)
             if len(header_candidates) < 5 and IDENTITY_RE.search(text) and RESULT_RE.search(text):
-                header_candidates.append(_row_payload(row_number, values))
-            folded = text.casefold()
+                header_candidates.append(_row_payload(row_number, values, formulas))
+            folded = (text + " " + " ".join(item["formula"] for item in formulas.values())).casefold()
             hit_terms = [original for original, term in term_pairs if term in folded]
             hit = len(hit_terms) == len(normalized) if match_mode == "all" else bool(hit_terms)
-            payload = _row_payload(row_number, values)
+            payload = _row_payload(row_number, values, formulas)
             if following:
                 context[row_number] = payload
                 following -= 1
             if hit and len(matches) < limit:
-                match_payload = _row_payload(row_number, values, hit_terms)
+                match_payload = _row_payload(row_number, values, formulas, hit_terms)
                 matches.append(match_payload)
                 context[row_number] = match_payload
                 for prior in previous:
@@ -271,13 +307,14 @@ def query_rows(path: Path, sheet: str, terms: list[str], limit: int = 40,
                 "note": "Rows are original worksheet rows; values were not recopied or recalculated by the model."}
     finally:
         workbook.close()
+        cached.close()
 
 
 def read_row_window(path: Path, sheet: str, row_start: int, limit: int = 40) -> dict[str, Any]:
     """Read an exact bounded worksheet row window after a query locates relevant coordinates."""
     row_start = max(1, int(row_start))
     limit = min(80, max(1, int(limit)))
-    workbook = load_workbook(path.resolve(), data_only=False, read_only=True, keep_links=False)
+    workbook, cached = _query_workbooks(path)
     try:
         if sheet not in workbook.sheetnames:
             raise ValueError(f"Unknown raw-data worksheet {sheet!r}; available: " + "；".join(workbook.sheetnames))
@@ -285,13 +322,13 @@ def read_row_window(path: Path, sheet: str, row_start: int, limit: int = 40) -> 
         rows = []
         header_candidates = []
         row_end = row_start + limit - 1
-        for row_number, row in enumerate(ws.iter_rows(), 1):
-            values = [_text(cell.value) for cell in row]
+        for row_number, row, cached_row in _paired_rows(ws, cached[sheet]):
+            values, formulas = _query_values(row, cached_row)
             text = " ".join(value for value in values if value)
             if len(header_candidates) < 5 and IDENTITY_RE.search(text) and RESULT_RE.search(text):
-                header_candidates.append(_row_payload(row_number, values))
+                header_candidates.append(_row_payload(row_number, values, formulas))
             if row_start <= row_number <= row_end:
-                rows.append(_row_payload(row_number, values))
+                rows.append(_row_payload(row_number, values, formulas))
             if row_number >= row_end:
                 break
         return {"source": str(path.resolve()), "sheet": sheet, "row_start": row_start,
@@ -300,6 +337,7 @@ def read_row_window(path: Path, sheet: str, row_start: int, limit: int = 40) -> 
                 "note": "Rows are original worksheet rows; values were not recopied or recalculated by the model."}
     finally:
         workbook.close()
+        cached.close()
 
 
 def write_extraction(result: dict[str, Any], output: Path) -> dict[str, str]:

@@ -80,7 +80,10 @@ export function apply(ctx){
  const publish=artifactPublisher(ctx,root);
  const seconds=Math.max(0,Number(process.env.CDMO_REVIEW_SECONDS??600));
  const configuredCalls=Math.max(0,Number(process.env.CDMO_REVIEW_CALLS??200));
- const continuousSeconds=Math.max(60,Number(process.env.CDMO_CONTINUOUS_SECONDS??1200));
+ const continuousSeconds=Math.max(0,Number(process.env.CDMO_CONTINUOUS_SECONDS??1200));
+ // The review limit and the per-continuation checkpoint are independent. Either can be disabled.
+ const turnSeconds=Math.min(seconds||Infinity,continuousSeconds||Infinity);
+ const turnDeadline=()=>Date.now()+turnSeconds*1000;
  const stallCalls=Math.max(20,Number(process.env.CDMO_STALL_CALLS??120));
  const limit=configuredCalls===0?Number.MAX_SAFE_INTEGER:configuredCalls;
   function entry(agent){const owner=String(agent.session.id??agent.id);let s=sessions.get(owner);if(!s){s={owner,agent,queue:Promise.resolve(),attempts:0,steps:0,run:null,closed:false,stopCount:0,noActionStops:0,lastToolStep:0,toolRestriction:null,answerTextSeen:false,finalAnswerSeen:false,finalResponseAttempts:0};sessions.set(owner,s);}return s;}
@@ -88,16 +91,21 @@ export function apply(ctx){
   async function snapshot(s,reason,announce=true){
    if(!s.run)return;
   const result=JSON.parse(await enqueue(s,()=>python('_lightweight_snapshot',{run_id:s.run},s.owner,undefined,{remaining_calls:Math.max(0,limit-s.attempts),deadline_at:(s.deadline??Date.now())/1000})));
-  const link=publish(s.run);if(link)result.html_url=link;
+  const link=result.html_path?publish(s.run):null;if(link)result.html_url=link;
   const pending=result.pending_projects??0;
   process.stderr.write(`[CDMO] ${reason}; status=${result.status}; pending=${pending}; ${result.html_path}\n`);
-   if(announce)s.agent.session.append('user/message',createUserMessage({content:[{type:'text',text:`审核状态：${result.status}；未完成范围 ${pending}。${reason}。结果：[打开本次 HTML](${result.html_url??result.html_path.replaceAll("\\","/")})`}],source:{kind:'plugin',plugin:name}}),{surfaceOp:'append'});
+   if(announce){
+    const url=result.html_url??result.html_path?.replaceAll('\\','/');
+    const summary=url?'[打开本次 HTML]('+url+')':'HTML 暂未生成';
+    s.agent.session.append('user/message',createUserMessage({content:[{type:'text',
+     text:'审核状态：'+result.status+'；未完成范围 '+pending+'。'+reason+'。结果：'+summary}],source:{kind:'plugin',plugin:name}}),{surfaceOp:'append'});
+   }
   return result;
  }
  function startTimer(s){
   if(s.timer||s.closed)return;
-  const requested=seconds===0?continuousSeconds:Math.min(seconds,continuousSeconds);
-  s.deadline??=Date.now()+requested*1000;
+  s.deadline??=turnDeadline();
+  if(!Number.isFinite(s.deadline))return;
   s.timer=setTimeout(()=>{if(inSopMode(s.agent)){clear(s);return;}s.closed=true;s.pauseReason='连续运行检查点';process.stderr.write('[CDMO] 到达连续运行检查点，已取消模型请求并保存部分结果。\n');s.agent.cancel(new Error('到达连续运行检查点，已保存部分结果；在本会话回复“继续”可续审'));void snapshot(s,'连续运行检查点').catch(e=>process.stderr.write(`保存失败: ${e.message}\n`));},Math.max(1,s.deadline-Date.now()));
   s.timer.unref?.();
  }
@@ -108,7 +116,7 @@ export function apply(ctx){
   const s=entry(agent);
   if(messages?.some(m=>m.source?.kind==='user')&&(s.userTurn!==turn||s.closed||s.finalResult)){
     clear(s);s.userTurn=turn;s.closed=false;s.failure=null;s.finalResult=null;s.finalResponseRequested=false;s.answerTextSeen=false;s.finalAnswerSeen=false;s.finalResponseAttempts=0;
-    s.attempts=0;s.steps=0;s.stopCount=0;s.noActionStops=0;s.lastToolStep=0;s.deadline=Date.now()+(seconds===0?continuousSeconds:Math.min(seconds,continuousSeconds))*1000;
+    s.attempts=0;s.steps=0;s.stopCount=0;s.noActionStops=0;s.lastToolStep=0;s.deadline=turnDeadline();
    s.lastPending=null;s.lastProgressAttempt=0;s.pauseReason=null;
    if(!s.run)s.run=JSON.parse(await enqueue(s,()=>python('_find_owned_run',{},s.owner))).run_id;
   }

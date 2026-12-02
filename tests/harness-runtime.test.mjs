@@ -114,6 +114,24 @@ test('real user continuation resets pause; plugin steering does not',async t=>{
  assert.equal((await s.hooks.get('agent/request')({agent:s.agent},async()=>({model:'test'}))).model,'test');
 });
 
+test('both review timers can be explicitly disabled',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});
+ const previous=[process.env.CDMO_REVIEW_SECONDS,process.env.CDMO_CONTINUOUS_SECONDS];
+ process.env.CDMO_REVIEW_SECONDS='0';
+ process.env.CDMO_CONTINUOUS_SECONDS='0';
+ try{
+  const s=setup();
+  await s.hooks.get('agent/request')({agent:s.agent},async()=>({}));
+  t.mock.timers.tick(3600000);
+  assert.equal(s.canceled,undefined);
+ }finally{
+  for(const [key,value] of [['CDMO_REVIEW_SECONDS',previous[0]],['CDMO_CONTINUOUS_SECONDS',previous[1]]]){
+   if(value===undefined)delete process.env[key];
+   else process.env[key]=value;
+  }
+ }
+});
+
 test('zero disables total budget but retains a continuous checkpoint',async t=>{
  t.mock.timers.enable({apis:['setTimeout','Date']});
  const previousSeconds=process.env.CDMO_REVIEW_SECONDS,previousCalls=process.env.CDMO_REVIEW_CALLS;

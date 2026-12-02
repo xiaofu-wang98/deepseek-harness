@@ -30,6 +30,8 @@ python -m pip install -r requirements.txt
 
 多来源任务会先显示拟定角色，得到用户明确确认后才解析。不同任务互不叠加报告全面自审。
 
+审核的 `CDMO_REVIEW_SECONDS` 是每次用户启动或恢复后的时限，`CDMO_CONTINUOUS_SECONDS` 是独立的连续运行检查点。各自设为 `0` 可关闭对应计时，两者都为 `0` 时审核工具不会按时间中断。
+
 ## 处理方式
 
 Word 一次解析生成 `report.md`、`tables.xlsx` 和 `document_map.json`；Markdown 保留正文顺序、真实表格、表题、脚注和图片占位。报告可容纳时完整读取，超出上下文时按真实检测项目和单表连续分页。

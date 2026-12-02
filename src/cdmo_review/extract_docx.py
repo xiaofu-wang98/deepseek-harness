@@ -34,6 +34,7 @@ except ImportError:  # Pillow is optional
 
 
 SCHEMA_VERSION = "2.0"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 HEADING_RE = re.compile(r"^(?:heading|标题)\s*([1-9])$", re.IGNORECASE)
 CN_HEADING_RE = re.compile(r"^([一二三四五六七八九])级标题$")
 CN_HEADING_LEVELS = {value: index for index, value in enumerate("一二三四五六七八九", 1)}
@@ -74,10 +75,30 @@ def heading_level(paragraph: Paragraph) -> int | None:
     return None
 
 
+def _paragraph_text(paragraph: Paragraph) -> tuple[str, str, str]:
+    result = {"visible": [], "deleted": [], "inserted": []}
+    tags = {qn(f"w:{text}") for text in ("t", "delText", "tab", "br", "cr")}
+    choice_tag, fallback_tag = (f"{{{MC}}}{v}" for v in ("Choice", "Fallback"))
+    for node in paragraph._p.iter():
+        if node.tag not in tags:
+            continue
+        parents = list(node.iterancestors())
+        if any(parent.tag in {choice_tag, fallback_tag} and
+               parent is not next((c for c in parent.getparent() if c.tag == choice_tag),
+                                  next((c for c in parent.getparent() if c.tag == fallback_tag), None))
+               for parent in parents):
+            continue
+        names = {p.tag for p in parents}
+        kind = ("deleted" if node.tag == qn("w:delText") or names & {qn("w:del"), qn("w:moveFrom")} else
+                "inserted" if names & {qn("w:ins"), qn("w:moveTo")} else "visible")
+        value = node.text or "" if node.tag in {qn("w:t"), qn("w:delText")} else " "
+        result[kind].append(value)
+    return tuple(compact("".join(result[k])) for k in ("visible", "deleted", "inserted"))
+
+
 def paragraph_raw_text(paragraph: Paragraph) -> tuple[str, str]:
-    visible = "".join(node.text or "" for node in paragraph._p.xpath(".//w:t"))
-    deleted = "".join(node.text or "" for node in paragraph._p.xpath(".//w:delText"))
-    return compact(visible), compact(deleted)
+    visible, deleted, _ = _paragraph_text(paragraph)
+    return visible, deleted
 
 
 def paragraph_comment_ids(paragraph: Paragraph) -> list[int]:
@@ -116,7 +137,7 @@ def paragraph_to_evidence(
     heading_path: list[str],
     annotatable: bool = True,
 ) -> dict[str, Any]:
-    text, deleted_text = paragraph_raw_text(paragraph)
+    text, deleted_text, inserted_text = _paragraph_text(paragraph)
     runs = []
     for index, run in enumerate(paragraph.runs, start=1):
         run_text = compact(run.text)
@@ -128,6 +149,7 @@ def paragraph_to_evidence(
         "kind": "paragraph",
         "text": text,
         "deleted_text": deleted_text,
+        "inserted_text": inserted_text,
         "style": paragraph.style.name if paragraph.style else "",
         "heading_level": level,
         "heading_path": list(heading_path),
@@ -148,12 +170,56 @@ def iter_body_blocks(document) -> Iterable[Paragraph | Table]:
             yield Table(child, document)
 
 
+def _extract_table(table, table_id, location, heading_path, *, index=None, annotatable=True):
+    record = {"kind": "table", "table_id": table_id, "heading_path": list(heading_path), "rows": [],
+              **({"block_index": location["block_index"]} if "block_index" in location else {})}
+    nested = []
+    evidence = []
+    for row_index, tr in enumerate(table._tbl.tr_lst, start=1):
+        row = {"row_index": row_index, "cells": []}
+        col_cursor = tr.grid_before + 1
+        for cell_index, tc in enumerate(tr.tc_lst, start=1):
+            cell = _Cell(tc, table)
+            try:
+                grid_span = tc.grid_span
+            except (TypeError, ValueError):
+                grid_span = 1
+            vmerge = tc.vMerge
+            current = {"cell_index": cell_index, "col_start": col_cursor, "col_span": grid_span,
+                       "vertical_merge": vmerge, "paragraph_evidence_ids": []}
+            row["cells"].append(current)
+            cell_id = f"{table_id}-r{row_index:04d}-c{col_cursor:04d}"
+            cell_location = {**location, "table_id": table_id, "row_index": row_index,
+                             "cell_index": cell_index, "col_start": col_cursor}
+            if index is not None:
+                cell_location["table_index"] = index
+            para_index = nested_index = 0
+            for child in cell.iter_inner_content():
+                if isinstance(child, Paragraph):
+                    para_index += 1
+                    evidence_id = f"{cell_id}-p{para_index:03d}"
+                    evidence.append(paragraph_to_evidence(child, evidence_id,
+                                    {**cell_location, "paragraph_index": para_index}, heading_path,
+                                    annotatable=annotatable))
+                    current["paragraph_evidence_ids"].append(evidence_id)
+                else:
+                    nested_index += 1
+                    sub_id = f"{cell_id}-t{nested_index:03d}"
+                    current.setdefault("nested_table_ids", []).append(sub_id)
+                    children, paragraphs = _extract_table(child, sub_id,
+                        {**location, "parent_cell": cell_id}, heading_path, annotatable=annotatable)
+                    nested.extend(children)
+                    evidence.extend(paragraphs)
+            col_cursor += grid_span
+        record["rows"].append(row)
+    return [record, *nested], evidence
+
+
 def extract_body(document) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     elements: list[dict[str, Any]] = []
     evidence: list[dict[str, Any]] = []
     heading_stack: list[tuple[int, str]] = []
-    body_paragraph_index = 0
-    table_index = 0
+    body_paragraph_index = table_index = 0
 
     for block_index, block in enumerate(iter_body_blocks(document), start=1):
         if isinstance(block, Paragraph):
@@ -166,69 +232,19 @@ def extract_body(document) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                 heading_stack.append((level, text))
             evidence_id = f"p-{body_paragraph_index:06d}"
             item = paragraph_to_evidence(
-                block,
-                evidence_id,
+                block, evidence_id,
                 {"container": "body", "block_index": block_index, "paragraph_index": body_paragraph_index},
                 [value for _, value in heading_stack],
             )
             evidence.append(item)
             elements.append({"kind": "paragraph", "evidence_id": evidence_id})
-            continue
-
-        table_index += 1
-        table_record: dict[str, Any] = {
-            "kind": "table",
-            "table_id": f"tbl-{table_index:04d}",
-            "block_index": block_index,
-            "heading_path": [value for _, value in heading_stack],
-            "rows": [],
-        }
-        for row_index, tr in enumerate(block._tbl.tr_lst, start=1):
-            row_record = {"row_index": row_index, "cells": []}
-            col_cursor = 1
-            for cell_index, tc in enumerate(tr.tc_lst, start=1):
-                cell = _Cell(tc, block)
-                grid_span = 1
-                if tc.tcPr is not None and tc.tcPr.gridSpan is not None:
-                    try:
-                        grid_span = int(tc.tcPr.gridSpan.val)
-                    except (TypeError, ValueError):
-                        grid_span = 1
-                vmerge = None
-                if tc.tcPr is not None and tc.tcPr.vMerge is not None:
-                    vmerge = tc.tcPr.vMerge.val or "continue"
-                cell_record = {
-                    "cell_index": cell_index,
-                    "col_start": col_cursor,
-                    "col_span": grid_span,
-                    "vertical_merge": vmerge,
-                    "paragraph_evidence_ids": [],
-                }
-                for para_index, paragraph in enumerate(cell.paragraphs, start=1):
-                    evidence_id = (
-                        f"tbl-{table_index:04d}-r{row_index:04d}-c{col_cursor:04d}-p{para_index:03d}"
-                    )
-                    item = paragraph_to_evidence(
-                        paragraph,
-                        evidence_id,
-                        {
-                            "container": "table_cell",
-                            "block_index": block_index,
-                            "table_index": table_index,
-                            "row_index": row_index,
-                            "cell_index": cell_index,
-                            "col_start": col_cursor,
-                            "paragraph_index": para_index,
-                        },
-                        [value for _, value in heading_stack],
-                    )
-                    evidence.append(item)
-                    cell_record["paragraph_evidence_ids"].append(evidence_id)
-                row_record["cells"].append(cell_record)
-                col_cursor += grid_span
-            table_record["rows"].append(row_record)
-        elements.append(table_record)
-
+        else:
+            table_index += 1
+            tables, paragraphs = _extract_table(block, f"tbl-{table_index:04d}",
+                {"container": "table_cell", "block_index": block_index}, [value for _, value in heading_stack],
+                index=table_index)
+            elements.extend(tables)
+            evidence.extend(paragraphs)
     return elements, evidence
 
 
@@ -236,26 +252,23 @@ def extract_header_footer(document) -> list[dict[str, Any]]:
     evidence: list[dict[str, Any]] = []
     seen_parts: set[str] = set()
     for section_index, section in enumerate(document.sections, start=1):
-        for container_name, container in (("header", section.header), ("footer", section.footer)):
+        for container_name in ("header", "footer", "first_page_header", "first_page_footer", "even_page_header", "even_page_footer"):
+            container = getattr(section, container_name)
+            if container.is_linked_to_previous:
+                continue
             part_name = str(container.part.partname)
             if part_name in seen_parts:
                 continue
             seen_parts.add(part_name)
+            prefix = f"{container_name}-s{section_index:03d}"
+            location = {"container": container_name, "section_index": section_index}
             for para_index, paragraph in enumerate(container.paragraphs, start=1):
-                evidence_id = f"{container_name}-s{section_index:03d}-p{para_index:04d}"
-                evidence.append(
-                    paragraph_to_evidence(
-                        paragraph,
-                        evidence_id,
-                        {
-                            "container": container_name,
-                            "section_index": section_index,
-                            "paragraph_index": para_index,
-                        },
-                        [],
-                        annotatable=False,
-                    )
-                )
+                evidence.append(paragraph_to_evidence(paragraph, f"{prefix}-p{para_index:04d}",
+                    {**location, "paragraph_index": para_index}, [], annotatable=False))
+            for table_index, table in enumerate(container.tables, start=1):
+                _, paragraphs = _extract_table(table, f"{prefix}-t{table_index:04d}", location, [],
+                                               index=table_index, annotatable=False)
+                evidence.extend(paragraphs)
     return evidence
 
 
