@@ -13,7 +13,7 @@ export const inject=['tools'];
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 async function logFailure(s,tool,payload,error){
  const rid=payload?.run_id??s.run;
- const directory=rid===s.run&&typeof rid==='string'&&/^[a-f0-9]{24}$/.test(rid)?path.join(root,'workspace/output/harness',rid):path.join(root,'workspace/output/tool-errors');
+ const directory=rid===s.run&&typeof rid==='string'&&/^[a-f0-9]{24}$/.test(rid)?path.join(s.workspaceRoot,'workspace/output/harness',rid):path.join(s.workspaceRoot,'workspace/output/tool-errors');
  await mkdir(directory,{recursive:true});
  const ownerHash=createHash('sha256').update(s.owner).digest('hex').slice(0,16);
  const record={time:new Date().toISOString(),session:ownerHash,tool,args:payload??null,error:error.message};
@@ -37,11 +37,12 @@ const descriptions={
  lightweight_finalize:'Finalize only after all review units are saved. If work remains, return the next pending project without closing the run; partial work is never reported as passed.'
 };
 
+function createReviewWorker(workspaceRoot, executable){
 let worker=null,workerBuffer='',workerErrors='',activeRequest=null,workerQueue=Promise.resolve(),idleTimer=null;
 function stopWorker(){clearTimeout(idleTimer);idleTimer=null;if(worker){worker.kill();worker=null;}workerBuffer='';workerErrors='';}
 function ensureWorker(){
  if(worker)return worker;
- worker=spawn(process.env.CDMO_PYTHON||'python',[path.join(root,'src/cdmo_review/harness_engine.py'),'--server'],{cwd:root,windowsHide:true,env:{...process.env,PYTHONUTF8:'1'},stdio:['pipe','pipe','pipe']});
+ worker=spawn(executable,[path.join(root,'src/cdmo_review/harness_engine.py'),'--server'],{cwd:root,windowsHide:true,env:{...process.env,PYTHONUTF8:'1',CDMO_WORKSPACE_ROOT:workspaceRoot},stdio:['pipe','pipe','pipe']});
  worker.stdout.setEncoding('utf8');worker.stderr.setEncoding('utf8');
  worker.stdout.on('data',chunk=>{
   workerBuffer+=chunk;
@@ -74,10 +75,26 @@ function python(tool,args,owner,signal,runtime_budget){
  const run=()=>invokePython({tool,args,owner,runtime_budget},signal);
  const result=workerQueue.catch(()=>{}).then(run);workerQueue=result;return result;
 }
-export function apply(ctx){
- applySop(ctx);
+function close(){
+ const pending=activeRequest;activeRequest=null;
+ if(pending){
+  clearTimeout(pending.timer);
+  pending.signal?.removeEventListener('abort',pending.abort);
+  pending.reject(new Error('Review plug-in disposed'));
+ }
+ stopWorker();
+}
+return {python, close};
+}
+export function apply(ctx, options={}){
+ options??={};
+ const sop=applySop(ctx,{...options,managedByReview:true});
+ const workspaceRoot=path.resolve(options.workspaceRoot||process.env.CDMO_WORKSPACE_ROOT||root);
+ const worker=createReviewWorker(workspaceRoot,options.python||process.env.CDMO_PYTHON||'python');
+ const {python}=worker;
  const sessions=new Map();
- const publish=artifactPublisher(ctx,root);
+ ctx.on('dispose',()=>{for(const s of sessions.values())clear(s);worker.close();sop.close();});
+ const publish=artifactPublisher(ctx,workspaceRoot);
  const seconds=Math.max(0,Number(process.env.CDMO_REVIEW_SECONDS??600));
  const configuredCalls=Math.max(0,Number(process.env.CDMO_REVIEW_CALLS??200));
  const continuousSeconds=Math.max(0,Number(process.env.CDMO_CONTINUOUS_SECONDS??1200));
@@ -86,7 +103,7 @@ export function apply(ctx){
  const turnDeadline=()=>Date.now()+turnSeconds*1000;
  const stallCalls=Math.max(20,Number(process.env.CDMO_STALL_CALLS??120));
  const limit=configuredCalls===0?Number.MAX_SAFE_INTEGER:configuredCalls;
-  function entry(agent){const owner=String(agent.session.id??agent.id);let s=sessions.get(owner);if(!s){s={owner,agent,queue:Promise.resolve(),attempts:0,steps:0,run:null,closed:false,stopCount:0,noActionStops:0,lastToolStep:0,toolRestriction:null,answerTextSeen:false,finalAnswerSeen:false,finalResponseAttempts:0};sessions.set(owner,s);}return s;}
+  function entry(agent){const owner=String(agent.session.id??agent.id);let s=sessions.get(owner);if(!s){s={owner,agent,workspaceRoot,queue:Promise.resolve(),attempts:0,steps:0,run:null,closed:false,stopCount:0,noActionStops:0,lastToolStep:0,toolRestriction:null,answerTextSeen:false,finalAnswerSeen:false,finalResponseAttempts:0};sessions.set(owner,s);}return s;}
   function enqueue(s,work){const p=s.queue.catch(()=>{}).then(work);s.queue=p;return p;}
   async function snapshot(s,reason,announce=true){
    if(!s.run)return;
@@ -132,7 +149,7 @@ export function apply(ctx){
   }
   const record={time:event.time,type:event.type,step:event.data.step??null,usage:event.data.usage??null};
   if(event.type==='request/header')record.request=event.data;
-  const directory=s.run?path.join(root,'workspace/output/harness',s.run):path.join(root,'workspace/output/metrics');
+  const directory=s.run?path.join(workspaceRoot,'workspace/output/harness',s.run):path.join(workspaceRoot,'workspace/output/metrics');
   const filename='requests-'+createHash('sha256').update(s.owner).digest('hex').slice(0,16)+'.jsonl';
   void enqueue(s,async()=>{await mkdir(directory,{recursive:true});await appendFile(path.join(directory,filename),JSON.stringify(record,(k,v)=>/api.?key|authorization|password|token$/i.test(k)?'[redacted]':v)+'\n','utf8');});
  });
@@ -156,7 +173,7 @@ export function apply(ctx){
    return output;
  });
  ctx.on('agent/turn-stopping',async({agent})=>{
-  if(inSopMode(agent))return;
+  if(inSopMode(agent))return sop.onTurnStopping(agent);
   const s=entry(agent);
   if(s.finalResult){
    clear(s);

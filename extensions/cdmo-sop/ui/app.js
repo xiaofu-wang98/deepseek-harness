@@ -7,6 +7,13 @@
   const actions = {fill: 'filled', missing_manual: 'missing', keep_template: 'kept'};
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const offline = window.__SOP_REPLAY_DATA__;
+  const runQuery = new URLSearchParams(location.search);
+  const artifactLabels = {'SOP.docx': '下载主 SOP', 'R01.docx': '下载 R01', 'sop-visual-report.html': '下载离线回放报告'};
+  function endpoint(route, args = runQuery) {
+    const url = new URL(route, location.href);
+    url.search = args.toString();
+    return url;
+  }
   const sources = new Map();
   const records = [];
   const flights = [];
@@ -84,10 +91,7 @@
     const card = node('details', '', 'slot');
     card.dataset.slotId = slot.slot_id;
     const title = node('summary');
-    const label = slot.kind === 'header_footer' ? slot.label
-      .replace(/SOP\([A-Z]\)-[A-Z]+-IP(?:XXX|\d+)-\d+-(?:XXX|\d+)(?:-R01)?/gi,
-        snapshot.document_numbers?.[active] || '待补录')
-      .replace(/IPXXX/gi, snapshot.project_code) : slot.label;
+    const label = slot.rendered_label ?? slot.label;
     title.append(node('span', stateNames[status], 'badge ' + status), node('span', label || slot.slot_id));
     card.append(title);
     const content = node('div', '', 'detail');
@@ -306,8 +310,10 @@
       }
     } else if (event.type === 'slot_updated') {
       (decisions[event.target] ??= {})[event.slot_id] = event;
-    } else if (event.type === 'bundle_finalized' && !offline) {
-      snapshot.qa = {missing: Array(event.missing_count), cross_check_warnings: Array(event.warning_count)};
+    } else if (event.type === 'bundle_finalized' && !offline && event.qa) {
+      snapshot.qa = event.qa;
+      snapshot.artifacts = event.artifacts;
+      if (render) renderQA();
     }
     if (render) {
       renderGraph();
@@ -336,6 +342,7 @@
     renderGraph();
     renderSummary();
     renderSlots();
+    renderQA();
   }
 
   async function play() {
@@ -352,6 +359,63 @@
     }
     duringPlayback = false;
     renderSummary();
+    renderQA();
+  }
+
+  function jumpToSlot(target, id) {
+    const slot = snapshot.templates[target]?.slots.find(item => item.slot_id === id);
+    if (!slot) return;
+    filter = 'all';
+    by('slot-filter').value = filter;
+    closedGroups.delete(target + ':' + (slot.section || '文档信息'));
+    openSlots.add(id);
+    tab(target);
+    const card = [...by('slot-tree').querySelectorAll('[data-slot-id]')].find(item => item.dataset.slotId === id);
+    if (card) {
+      card.scrollIntoView({block: 'nearest', behavior: reduceMotion.matches ? 'auto' : 'smooth'});
+      card.querySelector('summary').focus({preventScroll: true});
+    }
+  }
+
+  function qaItems(id, items, warnings) {
+    const entries = items.map(item => {
+      const target = item.target || 'record';
+      const text = item.message || item.reason || item.missing_reason || item.label || item.code || '待核对';
+      const entry = node('li');
+      const slot = snapshot.templates[target]?.slots.find(value => value.slot_id === item.slot_id);
+      entry.append(node('span', text));
+      if (slot) {
+        const button = node('button', '定位 ' + (target === 'record' ? 'R01' : '主 SOP') + ' · ' + (slot.rendered_label || slot.label || slot.slot_id));
+        button.type = 'button';
+        button.addEventListener('click', () => jumpToSlot(target, slot.slot_id));
+        entry.append(button);
+      }
+      if (warnings && item.linked_sop_slot_id) {
+        const button = node('button', '定位关联主 SOP');
+        button.type = 'button';
+        button.addEventListener('click', () => jumpToSlot('sop', item.linked_sop_slot_id));
+        entry.append(button);
+      }
+      return entry;
+    });
+    by(id).replaceChildren(...(entries.length ? entries : [node('li', '无')]));
+  }
+
+  function renderQA() {
+    const qa = duringPlayback ? null : snapshot.qa;
+    by('bundle-qa').hidden = !qa;
+    if (qa) {
+      qaItems('qa-missing', qa.missing, false);
+      qaItems('qa-warnings', qa.cross_check_warnings, true);
+    }
+    const downloads = !offline && qa ? (snapshot.artifacts ?? []).filter(name => Object.hasOwn(artifactLabels, name)) : [];
+    by('bundle-downloads').hidden = !downloads.length;
+    by('bundle-downloads').replaceChildren(...downloads.map(name => {
+      const link = node('a', artifactLabels[name]);
+      link.href = endpoint('download/' + name);
+      link.download = name;
+      return link;
+    }));
   }
 
   function tab(target) {
@@ -390,14 +454,14 @@
       for (const option of [1, 2]) by('speed' + option).setAttribute('aria-pressed', String(option === speed));
     });
   } else {
-    const args = new URLSearchParams(location.search);
-    fetch('/api/state?' + args).then(response => {
+    const args = new URLSearchParams(runQuery);
+    fetch(endpoint('api/state', args)).then(response => {
       if (!response.ok) throw new Error('Run unavailable');
       return response.json();
     }).then(data => {
       reset(data, true);
       args.set('after', String(last));
-      const stream = new EventSource('/api/events?' + args);
+      const stream = new EventSource(endpoint('api/events', args));
       stream.onopen = () => connection('实时连接', 'live');
       stream.onerror = () => connection('正在重连', 'loading');
       stream.onmessage = message => apply(JSON.parse(message.data));

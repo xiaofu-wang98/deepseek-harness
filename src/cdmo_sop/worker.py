@@ -151,17 +151,29 @@ def _counts(state, maps):
     return result
 
 
-def _snapshot(state, maps, *, full):
+def _canvas(template, meta, rules):
+    canvas = canvas_map(template)
+    for slot in canvas["slots"]:
+        if slot["kind"] not in {"metadata", "header_footer"}:
+            continue
+        label = rules.document_template.sub(lambda match: meta.get(
+            "record_doc_no" if match["record"] else "sop_doc_no", "文号待补录"), slot["label"])
+        label = rules.placeholder.sub(meta["project_code"], label)
+        slot["rendered_label"] = label
+    return canvas
+
+
+def _snapshot(state, maps, *, full, rules):
     return {"run_id": state["run_id"], "project_code": state["meta"]["project_code"],
             "status": state["status"], "document_numbers": {role: state["meta"].get(role + "_doc_no") for role in maps},
-            **({"templates": {role: canvas_map(tm) for role, tm in maps.items()},
+            **({"templates": {role: _canvas(tm, state["meta"], rules) for role, tm in maps.items()},
                 "decisions": state["decisions"]} if full else {}),
             "counts": _counts(state, maps), "qa": state.get("qa"),
             "last_event_id": len(state["events"])}
 
 
-def _envelope(state, maps, result, event_after=0):
-    return {"result": result, "snapshot": _snapshot(state, maps, full=event_after == 0),
+def _envelope(state, maps, result, event_after=0, *, rules):
+    return {"result": result, "snapshot": _snapshot(state, maps, full=event_after == 0, rules=rules),
             "new_events": state["events"][event_after:]}
 
 
@@ -373,7 +385,7 @@ class Engine:
         write_json(folder / "sources.json", sources)
         write_json(folder / "state.json", state)
         return _envelope(state, maps, {"run_id": run_id, "status": "draft", "source_aliases": list(sources),
-                                       "targets": list(maps), "counts": _counts(state, maps)})
+                                       "targets": list(maps), "counts": _counts(state, maps)}, rules=self.rules)
 
     def run(self, tool, args, owner, *, event_after=0):
         if tool not in TOOLS:
@@ -407,7 +419,7 @@ class Engine:
             if tool == "sop_open_session":
                 result = {"run_id": run_id, "status": state["status"], "source_aliases": [k for k in files if k not in maps],
                           "targets": list(maps), "counts": _counts(state, maps), "resumed": True}
-                return _envelope(state, maps, result, event_after)
+                return _envelope(state, maps, result, event_after, rules=rules)
             if tool in {"sop_get_template_map", "sop_read_source"}:
                 if args.get("offset", 0) < 0 or args.get("limit", 1) < 1 or args.get("text_offset", 0) < 0:
                     raise ValueError("Use nonnegative offsets and a positive limit")
@@ -424,7 +436,7 @@ class Engine:
                                     "total_slots": len(slots), "slots": slots[offset:offset + limit],
                                     "next_offset": offset + limit if offset + limit < len(slots) else None,
                                     "counts": _counts(state, maps)[role]}
-                return _envelope(state, maps, result, event_after)
+                return _envelope(state, maps, result, event_after, rules=rules)
             if tool == "sop_finalize_bundle":
                 return self._finalize(state, maps, files, folder, rules, event_after)
             if state["status"] != "draft":
@@ -450,22 +462,22 @@ class Engine:
                 slot = _assert_slot(maps[target], sid)
                 decision = _decision(state, maps, sources, target, slot, args)
                 if state["decisions"][target].get(sid) == decision:
-                    return _envelope(state, maps, {"slot_id": sid, "target": target, "unchanged": True}, event_after)
+                    return _envelope(state, maps, {"slot_id": sid, "target": target, "unchanged": True}, event_after, rules=rules)
                 state["decisions"][target][sid] = decision
                 _event(state, "slot_updated", {"target": target, "slot_id": sid, "label": slot["label"], **decision})
                 result = {"slot_id": sid, "target": target, "action": decision["action"]}
             write_json(folder / "state.json", state)
-            return _envelope(state, maps, result, event_after)
+            return _envelope(state, maps, result, event_after, rules=rules)
 
     def _finalize(self, state, maps, files, folder, rules, event_after):
         if state["status"] != "draft":
-            return _envelope(state, maps, state["qa"], event_after)
+            return _envelope(state, maps, state["qa"], event_after, rules=rules)
         unclosed = {role: [slot["slot_id"] for slot in tm["slots"]
                            if not slot["protected"] and not slot.get("default")
                            and slot["slot_id"] not in state["decisions"][role]]
                     for role, tm in maps.items()}
         if any(unclosed.values()):
-            return _envelope(state, maps, {"status": "pending_slots", "unclosed_slots": unclosed}, event_after)
+            return _envelope(state, maps, {"status": "pending_slots", "unclosed_slots": unclosed}, event_after, rules=rules)
         outputs = {}
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=folder) as temp:
             stage = Path(temp)
@@ -489,7 +501,7 @@ class Engine:
             _event(state, "bundle_finalized", {"status": result["status"], "missing_count": len(missing),
                                                "warning_count": len(warnings)})
             write_json(folder / "state.json", state)
-        return _envelope(state, maps, result, event_after)
+        return _envelope(state, maps, result, event_after, rules=rules)
 
 
 def main():

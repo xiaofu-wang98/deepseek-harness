@@ -28,7 +28,7 @@ from openpyxl.utils import get_column_letter
 import excel_source
 
 ROOT = Path(__file__).resolve().parents[2]
-STORE = ROOT / "workspace/output/harness"
+STORE = Path(os.environ.get("CDMO_WORKSPACE_ROOT") or ROOT).resolve() / "workspace/output/harness"
 CAPTION_RE = re.compile(r"(?:表|Table)\s*([A-Za-z]?\d+(?:[.\-]\d+)*)\s*[:：.、\-]?", re.I)
 TABLE_REF_RE = re.compile(r"(?:表|Table)\s*([A-Za-z]?\d+(?:[.\-]\d+)*)", re.I)
 CLAIM_RE = re.compile(

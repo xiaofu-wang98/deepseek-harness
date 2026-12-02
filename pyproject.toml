@@ -9,5 +9,8 @@ dependencies = [
   "openpyxl==3.1.5",
 ]
 
+[project.optional-dependencies]
+office = ["python-pptx>=1.0,<2", "Pillow>=10"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

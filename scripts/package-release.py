@@ -5,10 +5,11 @@ from datetime import datetime
 import hashlib,json,re,subprocess
 ROOT=Path(__file__).resolve().parents[1]
 version=json.loads((ROOT/'package.json').read_text(encoding='utf-8'))['version']
-files=['README.md','package.json','package-lock.json','requirements.txt','START.cmd','02_IMPORT_WORD.cmd',
+files=['README.md','package.json','package-lock.json','requirements.txt','pyproject.toml','START.cmd','02_IMPORT_WORD.cmd',
        'config/company.example.json','config/review-rules.json','config/sop-rules.json',
        'scripts/start-harness.ps1','scripts/import-word.ps1','scripts/preprocess-light.py','scripts/package-release.py',
-       'workspace/templates/sop/.gitkeep']
+       'workspace/templates/sop/.gitkeep','docs/PLUGIN_INTEGRATION.md',
+       'scripts/e2e_sop_dry_run.mjs','tests/test_cdmo_sop_engine.py','tests/sop_case_checks.py']
 for optional in ('config/release-samples.json','docs/ADQC_VALIDATION.md'):
     if (ROOT/optional).is_file():
         files.append(optional)

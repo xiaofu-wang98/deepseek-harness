@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>CDMO · SOP 编制看板</title>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="masthead">
@@ -25,6 +25,7 @@
       <div><p class="eyebrow">项目</p><h2 id="project">—</h2></div>
       <div id="summary-counts" class="counts" aria-live="polite"></div>
       <p id="qa-status" class="qa-status"></p>
+      <nav id="bundle-downloads" class="bundle-downloads" aria-label="草稿下载" hidden></nav>
     </div>
     <div class="workbench">
       <section class="panel evidence" aria-labelledby="evidence-title">
@@ -56,8 +57,15 @@
         <div id="slot-tree" class="panel-body slots" role="tabpanel" aria-labelledby="tab-sop" tabindex="0"></div>
       </section>
     </div>
+    <section class="qa-panel" id="bundle-qa" aria-labelledby="qa-title" hidden>
+      <h2 id="qa-title">草稿复核</h2>
+      <div class="qa-columns">
+        <div><h3>待补录</h3><ul id="qa-missing"></ul></div>
+        <div><h3>交叉校验告警</h3><ul id="qa-warnings"></ul></div>
+      </div>
+    </section>
   </main>
   <svg id="flight-overlay" aria-hidden="true"></svg>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@ import {spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {appendFile, mkdtemp, readFile, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -20,23 +20,28 @@ function python(args) {
   return result.stdout.trim();
 }
 
-export function setup(workspaceRoot) {
+export function setup(workspaceRoot, {services, publicBaseURL, maxCalls} = {}) {
   const hooks = new Map();
   const tools = new Map();
-  apply({on: (event, fn) => hooks.set(event, fn), tools: {register: tool => tools.set(tool.name, tool)}},
-    {workspaceRoot, autoOpen: false});
+  apply({...services, on: (event, fn) => hooks.set(event, fn), tools: {register: tool => tools.set(tool.name, tool)}},
+    {workspaceRoot, publicBaseURL, maxCalls, autoOpen: false});
+  const agents = new Map();
   return {
-    tools,
+    tools, hooks,
+    agent(id = 'dry-run') {
+      if (!agents.has(id)) agents.set(id, {session: {id}});
+      return agents.get(id);
+    },
     close: () => hooks.get('dispose')(),
     async call(name, args, id = 'dry-run') {
-      return JSON.parse(await tools.get('sop_' + name).execute(args, {agent: {session: {id}}}));
+      return JSON.parse(await tools.get('sop_' + name).execute(args, {agent: this.agent(id)}));
     },
   };
 }
 
 function route(dashboard, next) {
   const url = new URL(dashboard);
-  url.pathname = next;
+  url.pathname += next.replace(/^\//, '');
   return url;
 }
 
@@ -72,11 +77,12 @@ async function uploadFixture(workspace, fixture) {
   }
 }
 
-export async function runSynthetic({keep = false, onReady, useUpload = false} = {}) {
+export async function runSynthetic({keep = false, onReady, onOpened, onBeforeFinalize, useUpload = false, native} = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'cdmo-sop-'));
   const fixture = useUpload ? path.join(directory, 'fixtures') : directory;
   python(['tests/test_cdmo_sop_engine.py', fixture]);
-  const client = setup(directory);
+  const client = setup(directory, native);
+  const request = native?.request ?? fetch;
   let stream;
   try {
     const assets = await client.call('list_assets', {});
@@ -94,10 +100,12 @@ export async function runSynthetic({keep = false, onReady, useUpload = false} = 
       assert.deepEqual(await client.call('list_assets', {}), assets);
     }
     const opened = await client.call('open_session', {...files, ...metadata});
-    assert.match(opened.dashboard_url, /^http:\/\/127\.0\.0\.1:/);
+    if (native) assert.ok(opened.dashboard_url.startsWith(native.publicBaseURL + '/cdmo-sop/'));
+    else assert.match(opened.dashboard_url, /^http:\/\/127\.0\.0\.1:/);
+    await onOpened?.({directory, client, opened});
     const run = {run_id: opened.run_id};
     const events = route(opened.dashboard_url, '/api/events');
-    stream = (await fetch(events)).body.getReader();
+    stream = (await request(events)).body.getReader();
     const decoder = new TextDecoder();
     let received = decoder.decode((await stream.read()).value);
     assert.match(received, /connected/);
@@ -131,21 +139,30 @@ export async function runSynthetic({keep = false, onReady, useUpload = false} = 
     const resumed = await client.call('open_session', {resume_run_id: run.run_id});
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.dashboard_url, opened.dashboard_url);
+    await onBeforeFinalize?.({directory, client, opened});
+    const journal = path.join(directory, 'workspace/output/sop', run.run_id, 'events.jsonl');
+    const beforeFinalize = await stat(journal, {bigint: true});
     const bundle = await client.call('finalize_bundle', run);
+    const afterFinalize = await stat(journal, {bigint: true});
+    assert.equal(afterFinalize.ino, beforeFinalize.ino);
+    assert.ok(afterFinalize.size > beforeFinalize.size);
     assert.equal(bundle.status, 'draft_needs_review');
     assert.deepEqual(bundle.cross_check_warnings, []);
 
-    const logged = (await readFile(path.join(directory, 'workspace/output/sop', run.run_id, 'events.jsonl'), 'utf8'))
+    const completedLog = await readFile(journal, 'utf8');
+    const logged = completedLog
       .trim().split('\n').map(JSON.parse);
-    const latest = await fetch(route(opened.dashboard_url, '/api/state')).then(res => res.json());
+    const latest = await request(route(opened.dashboard_url, '/api/state')).then(res => res.json());
     assert.equal(latest.snapshot.last_event_id, logged.length);
     assert.deepEqual(latest.events, logged);
-    const resumedStream = (await fetch(events, {headers: {'Last-Event-ID': String(logged.length - 1)}})).body.getReader();
+    const resumedStream = (await request(events, {headers: {'Last-Event-ID': String(logged.length - 1)}})).body.getReader();
     try {
       let resumedData = decoder.decode((await resumedStream.read()).value);
       while (!resumedData.includes('bundle_finalized')) resumedData += decoder.decode((await resumedStream.read()).value);
       assert.match(resumedData, new RegExp('id: ' + logged.length + '\\n'));
       assert.doesNotMatch(resumedData, /session_opened/);
+      assert.match(resumedData, /"artifacts":\["SOP.docx","R01.docx"/);
+      assert.match(resumedData, /"qa":\{"missing":\[/);
     } finally {
       await resumedStream.cancel();
     }
@@ -157,25 +174,29 @@ export async function runSynthetic({keep = false, onReady, useUpload = false} = 
     for (const id of ['lane-graph', 'slot-tree', 'tab-sop', 'tab-record', 'flight-overlay', 'speed1', 'speed2']) {
       assert.ok(html.includes('id="' + id + '"'));
     }
-    assert.equal((await fetch(new URL(opened.dashboard_url).origin + '/api/state')).status, 404);
+    const withoutToken = route(opened.dashboard_url, '/api/state');
+    withoutToken.searchParams.delete('token');
+    assert.equal((await request(withoutToken)).status, 404);
     for (const link of Object.values(bundle.links)) {
-      const response = await fetch(link);
+      const response = await request(link);
       assert.equal(response.status, 200);
       assert.match(response.headers.get('content-disposition'), /attachment/);
       assert.ok((await response.arrayBuffer()).byteLength);
     }
     python(['tests/sop_case_checks.py', 'bundle', bundle.paths.sop, bundle.paths.record,
       path.join(fixture, 'workspace/templates/sop/Protein Content R01.docx')]);
+    await appendFile(journal, '{"seq":');
     const restarted = setup(directory);
     try {
       const restored = await restarted.call('open_session', {resume_run_id: run.run_id});
       assert.equal(restored.status, bundle.status);
       const restoredState = await fetch(route(restored.dashboard_url, '/api/state')).then(res => res.json());
       assert.deepEqual(restoredState, latest);
+      assert.equal(await readFile(journal, 'utf8'), completedLog);
     } finally {
       restarted.close();
     }
-    await onReady?.({directory, bundle});
+    await onReady?.({directory, bundle, activeURL: opened.dashboard_url});
     return {directory: keep ? directory : undefined, status: bundle.status, events: logged.length};
   } finally {
     await stream?.cancel();

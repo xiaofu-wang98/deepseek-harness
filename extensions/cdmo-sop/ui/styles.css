@@ -39,6 +39,17 @@ main { margin: auto; max-width: 1760px; padding: 20px 28px 28px; }
 .badge.missing { background: #fff0ce; color: #815000; }
 .badge.kept { background: #e1edff; color: #285285; }
 #qa-status { color: var(--muted); font-size: 12px; margin-left: auto; }
+.bundle-downloads { display: flex; flex-wrap: wrap; gap: 8px; }
+.bundle-downloads a { display: inline-block; padding: 7px 11px; border-radius: 6px; background: #166580; color: white; text-decoration: none; font-size: 13px; }
+.bundle-downloads a:hover { background: #12536b; }
+.bundle-downloads a:focus-visible { outline: 2px solid #12536b; outline-offset: 3px; }
+.qa-panel { margin-top: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: #fff; }
+.qa-panel h2 { margin: 0 0 8px; font-size: 16px; }
+.qa-panel h3 { margin: 0; font-size: 14px; }
+.qa-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px 22px; }
+.qa-columns ul { margin: 6px 0; padding-left: 18px; font-size: 13px; }
+.qa-columns li { padding: 4px 0; overflow-wrap: anywhere; }
+.qa-columns button { display: block; margin-top: 4px; text-align: left; }
 .workbench { display: grid; gap: 14px; grid-template-columns: minmax(0, 25fr) minmax(0, 32fr) minmax(0, 43fr); }
 .panel { min-width: 0; height: clamp(530px, calc(100dvh - 165px), 950px); display: flex; flex-direction: column; background: #fff; border: 1px solid var(--line); border-radius: 11px; box-shadow: 0 2px 6px #223f5910; overflow: hidden; }
 .panel > header { padding: 17px 16px 13px; border-bottom: 1px solid var(--line); }
@@ -79,7 +90,18 @@ summary { cursor: pointer; }
 #flight-overlay { position: fixed; inset: 0; z-index: 10; width: 100vw; height: 100vh; overflow: visible; pointer-events: none; }
 @media (max-width: 1020px) {
   main { padding: 16px; }
-  .workbench { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+  .bundle-downloads { display: flex; flex-wrap: wrap; gap: 8px; }
+.bundle-downloads a { display: inline-block; padding: 7px 11px; border-radius: 6px; background: #166580; color: white; text-decoration: none; font-size: 13px; }
+.bundle-downloads a:hover { background: #12536b; }
+.bundle-downloads a:focus-visible { outline: 2px solid #12536b; outline-offset: 3px; }
+.qa-panel { margin-top: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: #fff; }
+.qa-panel h2 { margin: 0 0 8px; font-size: 16px; }
+.qa-panel h3 { margin: 0; font-size: 14px; }
+.qa-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px 22px; }
+.qa-columns ul { margin: 6px 0; padding-left: 18px; font-size: 13px; }
+.qa-columns li { padding: 4px 0; overflow-wrap: anywhere; }
+.qa-columns button { display: block; margin-top: 4px; text-align: left; }
+.workbench { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
   .drafts { grid-column: 1 / -1; }
   .panel { height: 470px; }
 }
@@ -87,7 +109,18 @@ summary { cursor: pointer; }
   .masthead { padding: 12px; flex-wrap: wrap; gap: 9px; }
   .header-actions { width: 100%; }
   main { padding: 12px; }
-  .workbench { display: flex; flex-direction: column; }
+  .bundle-downloads { display: flex; flex-wrap: wrap; gap: 8px; }
+.bundle-downloads a { display: inline-block; padding: 7px 11px; border-radius: 6px; background: #166580; color: white; text-decoration: none; font-size: 13px; }
+.bundle-downloads a:hover { background: #12536b; }
+.bundle-downloads a:focus-visible { outline: 2px solid #12536b; outline-offset: 3px; }
+.qa-panel { margin-top: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 11px; background: #fff; }
+.qa-panel h2 { margin: 0 0 8px; font-size: 16px; }
+.qa-panel h3 { margin: 0; font-size: 14px; }
+.qa-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px 22px; }
+.qa-columns ul { margin: 6px 0; padding-left: 18px; font-size: 13px; }
+.qa-columns li { padding: 4px 0; overflow-wrap: anywhere; }
+.qa-columns button { display: block; margin-top: 4px; text-align: left; }
+.workbench { display: flex; flex-direction: column; }
   .panel { height: 380px; }
   .drafts { height: 560px; }
   #qa-status { margin-left: 0; }

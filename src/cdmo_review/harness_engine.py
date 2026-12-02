@@ -4,13 +4,14 @@ from __future__ import annotations
 from functools import lru_cache
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 import lightweight_review as review
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("CDMO_WORKSPACE_ROOT") or Path(__file__).resolve().parents[2]).resolve()
 STORE = ROOT / "workspace/output/harness"
 CURRENT_STATE_VERSION = "adqc-11"
 

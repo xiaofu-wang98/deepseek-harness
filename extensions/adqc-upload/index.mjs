@@ -88,12 +88,14 @@ export async function handleUpload(req,res,maxBytes=defaultMaxBytes,root=project
  }
 }
 
-export function apply(ctx){
+export function apply(ctx, options={}){
+ options??={};
+ const workspaceRoot=path.resolve(options.workspaceRoot||process.env.CDMO_WORKSPACE_ROOT||projectRoot);
  const configured=Number(process.env.CDMO_UPLOAD_MAX_BYTES||defaultMaxBytes);
  const maxBytes=Number.isFinite(configured)&&configured>0?configured:defaultMaxBytes;
  ctx.effect(()=>ctx.webServer.register({kind:'exact',path:'/adqc/upload',handler:async(req,res)=>{
   const rejection=ctx.connection.requestRejection(req);
   if(rejection){res.writeHead(rejection);res.end();return;}
-  await handleUpload(req,res,maxBytes);
+  await handleUpload(req,res,maxBytes,workspaceRoot);
  }}),'adqc-upload: authenticated Office upload');
 }

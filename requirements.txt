@@ -1,3 +1,4 @@
 python-docx==1.2.0
 lxml==6.1.1
 openpyxl==3.1.5
+# Optional Office readers: python -m pip install "python-pptx>=1.0,<2" "Pillow>=10"

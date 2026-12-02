@@ -116,11 +116,9 @@ window.__ModuleLoader__.load({
      files.push(...selected.map(file=>({file,role:role.id})));
     }
     const code=fields.querySelector('[data-adqc-project-code]').value.trim().toUpperCase();
-    if(!/^IP[0-9]{3,}$/.test(code)){setMessage('请输入项目号，例如 IP999');return;}
+    if(!code){setMessage('请输入项目号');return;}
     const documentNo=fields.querySelector('[data-adqc-document-no]').value.trim().toUpperCase();
-    if(documentNo&&!/^SOP\([A-Z]\)-[A-Z]+-IP\d+-\d+-\d+$/.test(documentNo)){
-     setMessage('请输入主 SOP 文号，例如 SOP(C)-QC-IP999-1-003');return;
-    }
+    const recordNo=fields.querySelector('[data-adqc-record-no]').value.trim().toUpperCase();
     try{
      const uploaded=await send(files,setMessage);
      const names={report:'AD 报告',sop:'主 SOP 空模板',record:'R01 空模板',ppt:'补充 PPT'};
@@ -129,6 +127,7 @@ window.__ModuleLoader__.load({
       paired?'请生成主 SOP 和 R01 草稿。':'请生成主 SOP 草稿。',
       '项目号：'+code,
       ...(documentNo?['主 SOP 文号：'+documentNo]:[]),
+      ...(paired&&recordNo?['检测记录文号：'+recordNo]:[]),
       ...uploaded.map(item=>names[item.role]+'：'+item.path),
      ];
      addToDraft(lines.join('\n'));
@@ -158,6 +157,8 @@ window.__ModuleLoader__.load({
         disabled:busy,onChange:()=>setMessage(""),"data-adqc-project-code":true})]}),
        jsx.jsxs("label",{children:["主 SOP 文号（可选）",jsx.jsx("input",{type:"text",placeholder:"SOP(C)-QC-IP999-1-003",
         maxLength:90,disabled:busy,onChange:()=>setMessage(""),"data-adqc-document-no":true})]}),
+       jsx.jsxs("label",{children:["检测记录文号（可选）",jsx.jsx("input",{type:"text",placeholder:"SOP(C)-QC-IP999-1-003-R01",
+        maxLength:90,disabled:busy,onChange:()=>setMessage(""),"data-adqc-record-no":true})]}),
       ]}):jsx.jsxs("div",{className:"adqcUploadChoices",children:[
        jsx.jsxs("button",{type:"button",onClick:chooseReview,children:["审核报告",jsx.jsx("span",{children:"选择 Word 或 Excel 审核文件"})]}),
        jsx.jsxs("button",{type:"button",onClick:()=>setSopForm(true),children:["生成 SOP/R01",jsx.jsx("span",{children:"上传 AD 报告、空模板和可选 PPT"})]}),
