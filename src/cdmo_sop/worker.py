@@ -28,6 +28,7 @@ NUMBER_TOKEN = re.compile(r"(?<![A-Za-z0-9])[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?
                           r"\d+(?:[.,]\d+)?|[.,]\d+)(?:[eE][-+]?\d+)?")
 STEP_PREFIX = re.compile(r"(?m)^\s*(?:\(\d+\)|\d+[)．、]|\d+\.(?!\d))\s*")
 RANGE_SEPARATOR = re.compile(r"(?<=\d)\s*-\s*(?=[+-]?\d)")
+OUTPUT_NAMES = {"sop": "SOP.docx", "record": "R01.docx"}
 TOOLS = {"sop_list_assets", "sop_open_session", "sop_read_source", "sop_get_template_map",
          "sop_fill_slot", "sop_finalize_bundle"}
 MAX_PACKAGE_BYTES = 75 * 1024 * 1024
@@ -416,6 +417,9 @@ class Engine:
                    or not file.is_file() or checksum(file) != state["hashes"][role] for role, file in files.items()):
                 raise ValueError("SOP input fingerprint changed; open a new run")
             maps = read_json(folder / "template_map.json")
+            if state["status"] != "draft" and tool in {"sop_open_session", "sop_finalize_bundle"}:
+                for role in maps:
+                    validate_word(folder / OUTPUT_NAMES[role], rules=rules)
             if tool == "sop_open_session":
                 result = {"run_id": run_id, "status": state["status"], "source_aliases": [k for k in files if k not in maps],
                           "targets": list(maps), "counts": _counts(state, maps), "resumed": True}
@@ -481,9 +485,8 @@ class Engine:
         outputs = {}
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=folder) as temp:
             stage = Path(temp)
-            output_names = {"sop": "SOP.docx", "record": "R01.docx"}
             for role, tm in maps.items():
-                dest = stage / output_names[role]
+                dest = stage / OUTPUT_NAMES[role]
                 outputs[role] = write_document(files[role], tm, state["decisions"][role], state["meta"], dest, rules=rules)
                 validate_word(dest, rules=rules)
             if any(checksum(file) != state["hashes"][role] for role, file in files.items()):
@@ -492,9 +495,9 @@ class Engine:
             missing = [{"target": role, **item} for role, product in outputs.items() for item in product["missing"]]
             # A document is only eligible for publication once the state commit below succeeds.
             for role in maps:
-                os.replace(stage / output_names[role], folder / output_names[role])
+                os.replace(stage / OUTPUT_NAMES[role], folder / OUTPUT_NAMES[role])
             result = {"status": "draft_needs_review" if warnings or missing else "draft_ready",
-                      "paths": {role: str(folder / output_names[role]) for role in maps},
+                      "paths": {role: str(folder / OUTPUT_NAMES[role]) for role in maps},
                       "counts": _counts(state, maps), "missing": missing, "cross_check_warnings": warnings}
             state["status"] = result["status"]
             state["qa"] = result

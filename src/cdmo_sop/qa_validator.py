@@ -47,16 +47,23 @@ def cross_check(maps, decisions, outputs, meta, *, rules=None):
     if "record" not in maps:
         return []
     warnings = []
+    metadata = {
+        role: next((slot["slot_id"] for slot in template["slots"]
+                    if slot.get("kind") in {"header_footer", "metadata"} and not slot.get("protected")), None)
+        for role, template in maps.items()
+    }
+    number_location = {"target": "record", "slot_id": metadata.get("record"),
+                       "linked_sop_slot_id": metadata.get("sop")}
     main_number = meta.get("sop_doc_no")
     record_number = meta.get("record_doc_no")
     record_match = rules.document.fullmatch(record_number) if record_number else None
     suffix = record_match["record"] if record_match else None
     if main_number and record_number and (not suffix or record_number.upper() != main_number.upper() + suffix.upper()):
-        warnings.append({"code": "document_number_mismatch", "message": "SOP 与 R01 文件编号不匹配"})
+        warnings.append({"code": "document_number_mismatch", "message": "SOP 与 R01 文件编号不匹配", **number_location})
     main_match = rules.document.fullmatch(main_number) if main_number else None
     if meta.get("project_code") and any(match and match["project"].upper() != meta["project_code"].upper()
                                        for match in (main_match, record_match)):
-        warnings.append({"code": "project_mismatch", "message": "文件编号与项目号不匹配"})
+        warnings.append({"code": "project_mismatch", "message": "文件编号与项目号不匹配", **number_location})
     sop = outputs["sop"]["written"]
     sop_slots = {s["slot_id"]: s for s in maps.get("sop", {}).get("slots", [])}
     record = outputs["record"]["written"]

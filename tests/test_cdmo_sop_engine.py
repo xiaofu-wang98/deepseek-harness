@@ -202,6 +202,28 @@ def test_single_document_requires_figure_disposition(tmp_path):
     validate_word(bundle["paths"]["sop"])
 
 
+def test_resuming_a_finalized_run_blocks_a_legacy_placeholder(tmp_path):
+    import pytest
+    args = make_cases(tmp_path)
+    args.pop("record_template_docx")
+    engine = Engine(tmp_path)
+    opened = engine.run("sop_open_session", args, "owner")["result"]
+    run = {"run_id": opened["run_id"]}
+    slots = engine.run("sop_get_template_map", run, "owner")["result"]["sop"]["slots"]
+    for slot in slots:
+        if not slot.get("default"):
+            engine.run("sop_fill_slot", {**run, "target": "sop", "slot_id": slot["slot_id"],
+                       "action": "missing_manual", "missing_reason": "Needs source review"}, "owner")
+    bundle = engine.run("sop_finalize_bundle", run, "owner")["result"]
+    legacy = Document(bundle["paths"]["sop"])
+    legacy.add_paragraph("[待补录]")
+    legacy.save(bundle["paths"]["sop"])
+    with pytest.raises(ValueError, match="Unresolved SOP placeholder"):
+        engine.run("sop_open_session", {"resume_run_id": run["run_id"]}, "owner")
+    with pytest.raises(ValueError, match="Unresolved SOP placeholder"):
+        engine.run("sop_finalize_bundle", run, "owner")
+
+
 def test_deleted_text_is_excluded_and_pending_source_is_flagged(tmp_path):
     from docx.oxml import OxmlElement
     doc = Document()
@@ -223,15 +245,23 @@ def test_deleted_text_is_excluded_and_pending_source_is_flagged(tmp_path):
 
 def test_qa_detects_changed_link_and_document_pair():
     from cdmo_sop.qa_validator import cross_check
-    maps = {"record": {"slots": [{"slot_id": "RECORD:0001", "sync_group": "equipment"}]}}
+    maps = {"sop": {"slots": [{"slot_id": "SOP:0020", "kind": "metadata"}]},
+            "record": {"slots": [{"slot_id": "RECORD:0001", "sync_group": "equipment"},
+                                 {"slot_id": "RECORD:0020", "kind": "header_footer"}]}}
     decisions = {"record": {"RECORD:0001": {"linked_sop_slot_id": "SOP:0001", "linked_sop_cell": [2, 1]}}}
     outputs = {"sop": {"written": {"SOP:0001": [["Current row"]]}},
                "record": {"written": {"RECORD:0001": "Previously linked value"}}}
     metadata = {"sop_doc_no": "SOP(C)-QC-IP999-1-003", "record_doc_no": "SOP(C)-QC-IP999-1-004-R01",
                 "project_code": "IP999"}
-    assert {w["code"] for w in cross_check(maps, decisions, outputs, metadata)} == {
-        "document_number_mismatch", "linked_value_mismatch"
-    }
+    warnings = {warning["code"]: warning for warning in cross_check(maps, decisions, outputs, metadata)}
+    assert set(warnings) == {"document_number_mismatch", "linked_value_mismatch"}
+    number_warning = warnings["document_number_mismatch"]
+    assert (number_warning["target"], number_warning["slot_id"], number_warning["linked_sop_slot_id"]) == (
+        "record", "RECORD:0020", "SOP:0020")
+    project_warning = next(warning for warning in cross_check(
+        maps, decisions, outputs, {**metadata, "project_code": "IP998"})
+        if warning["code"] == "project_mismatch")
+    assert (project_warning["slot_id"], project_warning["linked_sop_slot_id"]) == ("RECORD:0020", "SOP:0020")
 
 
 def test_decimal_evidence_whole_numbers_grouping_ranges_and_steps():
